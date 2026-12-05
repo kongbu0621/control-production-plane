@@ -24,12 +24,16 @@
 
 下表说明组件职责。P 已提供 Local Hand 和 Ledger 的静态适配器；实际可执行范围取决于部署开放的项目与验证。P 还可经 K 公共库查询知识、登记准确版本的采用，并回流原任务结果。
 
-| 组件 | 主要职责与本仓关系 |
-| --- | --- |
-| **control-production-plane（P）** | 协调目标、计划、执行、验证、修复与接续，关联成果及验收决定 |
-| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行后端：P 通过其公共入口准备、提交、查询和取消任务；Local Hand 执行获准任务并返回原状态与封存证据 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 成果存储：P 经现有 `local-hand-archive` 保存成功封存的候选成果，按准确版本读回供审查；Ledger 保存内容与来源 |
-| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 可选知识组件：提供已准入的准确知识版本；P 登记采用、回流使用反馈并投递明确学习候选，知识审查和状态管理留在 K |
+| 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
+| --- | --- | --- |
+| **control-production-plane（P）** | 协调生产目标、任务尝试、执行、验证与接续 | 本仓拥有生产运行与尝试协调，关联原目标、候选成果和验收决定 |
+| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行获准机器任务，返回原任务状态、结果与封存证据 | 已通过公共入口准备、提交、查询和取消获准任务；机器执行状态归 Local Hand |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 已通过归档适配保存候选成果并按准确版本读回；保存成功不等于生产验收 |
+| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 已有可选知识查询、采用、反馈与候选投递；知识准入和生命周期归 K |
+| [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 模型任务可按需经适配组合；P 的业务任务/预算与 Runtime 逐调用记录分责，不能据此宣称 P 已接通模型 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划作为应用组织资料和形成候选的能力；不新增第二套生产调度，接入待实现 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划按任务需求查询定义、条件和依赖；语义命中不代替验收或执行授权，接入待实现 |
+| [local-llm-cross-platform-benchmark](https://github.com/kongbu0621/local-llm-cross-platform-benchmark) | 保存限定条件下的模型实测、质量与性能记录及可复现依据 | 可作为执行方案或模型选用的参考证据；不能以评测排名替代本任务验收，专用接入未实现 |
 
 知识接入是可选能力。任务未把知识列为必需输入时，可以独立推进，并记录未配置或降级的原因；任务若明确要求必需知识，未配置、无匹配或查询失败时，应阻止依赖它的新执行。不能伪造知识查询或回流成功。
 
@@ -44,6 +48,8 @@
 5. 验收者依据原目标给出决定，调用方拿到明确版本的候选成果和验收记录，决定下一步如何使用。
 
 固定验证通过是验收依据之一。首版的交付终点是**有明确版本、验证结果和验收决定的候选成果**；应用补丁到目标工作区、提交或合并 Git 属于后续操作，应分别核验和记录。
+
+新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
 
 ## 完整设计与实现状态
 
