@@ -6,6 +6,36 @@
 
 **当前版本：`0.1.0a6` alpha · Linux / Python 3.12 · [MIT 许可](LICENSE)。** 已有运行记录核心、Local Hand 公共 CLI 适配、证据下载、Ledger 归档与指定版本读回，以及可选 K 知识采用、结果反馈和明确学习候选的可靠投递。适配链路已通过合成验证，并在原部署完成一次真实 README 候选的执行、归档、指定版本读回与明确验收；P/K 已完成一次真实知识采用、候选验收与结果回流；另已通过五个安装态合成组合恢复窗口，以及已有真实试点的只读恢复对账和同机原路径受控切换。切换范围为原 P 记录/回执接续、K 新采用与反馈、Ledger 准确材料和成果读取；恢复后的归档 CLI 已验证旧回执复用与 P 准确读回，并于 2026-10-20 完成一个新真实任务的新成果归档、准确读回与候选 ACCEPT；该任务的后续本地整合发布和知识反馈已分别核对。Ledger A3 已结合原 Code Driver/P 与独立 Generic Agent 的实际消费证据，在所列范围内验收完成，见[Ledger A3 验收记录](https://github.com/kongbu0621/infra-artifact-ledger/blob/5e2c73fbe794b530117c063e45782255f7281141/docs/A3_CODE_DRIVER_CONSUMPTION.md)。P/K 的同一工作流仅计作其中一个消费侧；本仓跨机切换和完整生产资格仍需分别验证，详见[组合恢复范围](docs/COMBINED_RECOVERY.md#真实试点的受控启用)。当前已实现入口见[开始使用](#开始使用)。
 
+<!-- knowledge-collaboration:start -->
+## 知识库相关仓库协作关系
+
+本知识库由 **7 个 Public 组件仓库 + 2 个 Private 应用／内容仓库**协作。下图与职责表列出这 9 个仓库；私有仓库链接需要相应访问权限，公共组件可由其他宿主独立复用。
+
+实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署；两个新组件仍待实现。
+
+[![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.svg)](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png?raw=true)
+
+[高清原图（点击放大）](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png?raw=true) · [详细协作说明](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/ARCHITECTURE_MAPS.md#repositories) · [Mermaid 图源](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.mmd)
+
+打开高清原图后，可点击图片切换适合窗口与原始尺寸，再滚动查看细节；也可保存到本地图片查看器缩放。
+
+### 各仓库的职责和作用
+
+| 类型 | 仓库 | 职责与边界 |
+| --- | --- | --- |
+| Private | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench) | 业务宿主：材料、阅读、搜索、编辑、权限、任务策略、质量验收、采用与发布；提供模型、内容、语义查询及存储适配 |
+| Private | [engineering-experience](https://github.com/kongbu0621/engineering-experience) | 保存经验正文、成功与失败案例、适用条件、证据和 Git 修订；经验收录不自动完成 K 准入 |
+| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 待实现：组织获准证据、生成草稿候选、组装与检查引用、提出绑定基础修订的更新提案；候选由宿主保存和采用 |
+| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 待实现：定义版本、概念关系、证据关联、血缘及影响查询；具体含义与采用规则由业务层定义 |
+| Public | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 正式运行知识的审查、生效、采用、反馈、修订与退役；按需接入，不是普通阅读的前置 |
+| Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
+| Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
+| Public | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 模型服务配置、调用身份、协议、用量、预算、取消及恢复；不接管业务质量和发布决定 |
+| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 准确内容、稳定身份、不可变版本、来源与读写回执；不决定知识是否生效 |
+
+经验库保存经验正文，Wiki 核心生成整理候选，K 管理正式运行知识生命周期，三者各有职责。具体业务语义由业务层定义，语义组件提供通用机制；P 与 Local Hand 按需使用，普通阅读与编辑不必经过它们。9 个仓库不意味着 9 个数据库：各组件通过明确接口操作所属记录，并引用准确内容版本。
+<!-- knowledge-collaboration:end -->
+
 ## 它负责什么
 
 | 使用者的问题 | 本组件的职责 |
@@ -33,7 +63,6 @@
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 模型任务可按需经适配组合；P 的业务任务/预算与 Runtime 逐调用记录分责，不能据此宣称 P 已接通模型 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划作为应用组织资料和形成候选的能力；不新增第二套生产调度，接入待实现 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划按任务需求查询定义、条件和依赖；语义命中不代替验收或执行授权，接入待实现 |
-| [local-llm-cross-platform-benchmark](https://github.com/kongbu0621/local-llm-cross-platform-benchmark) | 保存限定条件下的模型实测、质量与性能记录及可复现依据 | 可作为执行方案或模型选用的参考证据；不能以评测排名替代本任务验收，专用接入未实现 |
 
 知识接入是可选能力。任务未把知识列为必需输入时，可以独立推进，并记录未配置或降级的原因；任务若明确要求必需知识，未配置、无匹配或查询失败时，应阻止依赖它的新执行。不能伪造知识查询或回流成功。
 
