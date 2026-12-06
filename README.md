@@ -6,6 +6,8 @@
 
 **当前版本：`0.1.0a6` alpha · Linux / Python 3.12 · [MIT 许可](LICENSE)。** 已有运行记录核心、Local Hand 公共 CLI 适配、证据下载、Ledger 归档与指定版本读回，以及可选 K 知识采用、结果反馈和明确学习候选的可靠投递。适配链路已通过合成验证，并在原部署完成一次真实 README 候选的执行、归档、指定版本读回与明确验收；P/K 已完成一次真实知识采用、候选验收与结果回流；另已通过五个安装态合成组合恢复窗口，以及已有真实试点的只读恢复对账和同机原路径受控切换。切换范围为原 P 记录/回执接续、K 新采用与反馈、Ledger 准确材料和成果读取；恢复后的归档 CLI 已验证旧回执复用与 P 准确读回，并于 2026-10-20 完成一个新真实任务的新成果归档、准确读回与候选 ACCEPT；该任务的后续本地整合发布和知识反馈已分别核对。Ledger A3 已结合原 Code Driver/P 与独立 Generic Agent 的实际消费证据，在所列范围内验收完成，见[Ledger A3 验收记录](https://github.com/kongbu0621/infra-artifact-ledger/blob/5e2c73fbe794b530117c063e45782255f7281141/docs/A3_CODE_DRIVER_CONSUMPTION.md)。P/K 的同一工作流仅计作其中一个消费侧；本仓跨机切换和完整生产资格仍需分别验证，详见[组合恢复范围](docs/COMBINED_RECOVERY.md#真实试点的受控启用)。当前已实现入口见[开始使用](#开始使用)。
 
+**知识库图与说明（本仓保存）：** [九仓组件架构与数据存储](docs/ARCHITECTURE_MAPS.md#architecture) · [知识库组件协作关系图](docs/ARCHITECTURE_MAPS.md#repositories) · [六项技术如何用于各仓库](docs/ARCHITECTURE_MAPS.md#route) · [六项技术逐仓应用表](docs/TECHNICAL_ROADMAP.md#technology-usage-tables) · [数据库关系图与七张表](docs/DATABASE_MAP.md)。图示、图源和配套说明均在本仓；协作图在下方直接展示，包含 7 个 Public 组件与 2 个 Private 仓库。
+
 <!-- knowledge-collaboration:start -->
 ## 知识库相关仓库协作关系
 
@@ -13,9 +15,9 @@
 
 实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署；两个新组件仍待实现。
 
-[![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.svg)](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png)
+[![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](docs/diagrams/knowledge-repositories.svg)](https://github.com/kongbu0621/control-production-plane/raw/ad77e9f0c220e97ecbd72f6cbba157a2009a50d3/docs/diagrams/knowledge-repositories.png)
 
-[高清原图（点击放大）](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png) · [详细协作说明](https://github.com/kongbu0621/llm-wiki-core/blob/fc5366031b6d77e9a3fd0507685502c889b75312/docs/ARCHITECTURE_MAPS.md#repositories) · [Mermaid 图源](https://github.com/kongbu0621/llm-wiki-core/blob/fc5366031b6d77e9a3fd0507685502c889b75312/docs/diagrams/knowledge-repositories.mmd)
+[高清原图（点击放大）](https://github.com/kongbu0621/control-production-plane/raw/ad77e9f0c220e97ecbd72f6cbba157a2009a50d3/docs/diagrams/knowledge-repositories.png) · [详细协作说明](docs/ARCHITECTURE_MAPS.md#repositories) · [Mermaid 图源](docs/diagrams/knowledge-repositories.mmd)
 
 打开高清原图后，可点击图片切换适合窗口与原始尺寸，再滚动查看细节；也可保存到本地图片查看器缩放。
 
