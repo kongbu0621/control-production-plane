@@ -617,6 +617,122 @@ class AdapterTests(unittest.TestCase):
         return dict(action_id=action, operation_id=self.request['operation_id'],
                     request_digest=self.request['request_digest'], evidence_ref='demo:independent-proof')
 
+    def failed_status(self, request):
+        return dict(operation_id=request['operation_id'], request_digest=request['request_digest'],
+            lifecycle='TERMINAL', outcome='FAILED', phase='EXITED', evidence='STAGING',
+            exit_proof=dict(future_start_blocked=True, tree_exited=True, writers_stopped=True))
+
+    def delayed_status(self):
+        action = self.queue('query')
+        with patch.object(self.adapter, '_summary', side_effect=ControlError('STORAGE_ERROR', 'Read gap')):
+            with self.assertRaises(ControlError) as raised:
+                self.adapter.perform(action)
+        self.assertEqual(raised.exception.code, 'CALL_UNKNOWN')
+        self.assertTrue(self.store.get_action(action)['call_closed'])
+        return action
+
+    def check_delayed_status(self, *, first=False, refresh=False, running=False):
+        self.perform('prepare')
+        if not first:
+            proof = self.unconfirmed_submit()
+        original = self.request['request_digest']
+        if not running:
+            self.status = self.failed_status(self.request)
+        earlier = self.delayed_status()
+        later = self.queue('query')
+        if not first:
+            self.store.execute(command('confirm_not_accepted', proof))
+        if refresh:
+            self.perform('prepare')
+            self.assertNotEqual(original, self.request['request_digest'])
+            del self.status
+        self.unconfirmed_submit()
+        before = self.store.get_run('example')
+        calls = len(self.requests)
+        saved = self.adapter.reconcile(earlier)
+        self.assertEqual(saved['response']['observation']['request_digest'], original)
+        self.assertEqual(self.adapter.reconcile(earlier), saved)
+        self.assertEqual(len(self.requests), calls)
+        self.assertEqual(self.store.get_run('example'), before)
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        with self.assertRaises(ControlError):
+            self.store.execute(command('revise', dict(run_id='example', expected_revision=1, plan=before['plan'])))
+        # Queued before submit, but actually dispatched afterwards.
+        self.adapter.perform(later)
+        current = self.store.get_run('example')['attempt']['observation']
+        self.assertEqual(current['evidence_ref'], 'cli:' + later)
+        self.assertEqual(current['request_digest'], self.request['request_digest'])
+
+    def test_delayed_exit_before_first_submit_is_history_only(self):
+        self.check_delayed_status(first=True)
+
+    def test_delayed_exit_does_not_confirm_identical_resubmission(self):
+        self.check_delayed_status()
+
+    def test_delayed_running_does_not_describe_identical_resubmission(self):
+        self.check_delayed_status(running=True)
+
+    def test_delayed_exit_retains_original_digest_after_changed_resubmission(self):
+        self.check_delayed_status(refresh=True)
+
+    def test_late_running_after_new_ready_holds_retry_until_original_exit(self):
+        self.perform('prepare')
+        proof = self.unconfirmed_submit()
+        query = self.delayed_status()
+        self.store.execute(command('confirm_not_accepted', proof))
+        self.perform('prepare')
+        self.assertNotEqual(self.request['request_digest'], proof['request_digest'])
+        retry = self.queue('submit')
+        before = self.store.get_run('example')
+        self.adapter.reconcile(query)
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        with self.assertRaises(ControlError) as blocked:
+            self.adapter.perform(retry)
+        self.assertEqual(blocked.exception.code, 'CONFLICT')
+        self.assertEqual(self.store.get_action(retry)['state'], 'QUEUED')
+        self.assertEqual(self.store.get_run('example'), before)
+        self.status = self.failed_status(proof)
+        exit_query = self.perform('query')
+        self.assertEqual(self.store.get_action(exit_query)['response']['observation']['request_digest'],
+                         proof['request_digest'])
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
+        with self.assertRaises(ControlError):
+            self.queue('submit')
+        self.assertEqual(sum(r['tool'] == 'lh_job_submit' for r in self.requests), 1)
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 0)
+
+    def test_new_ready_digest_cannot_prove_exit_of_previous_submission(self):
+        self.perform('prepare')
+        proof = self.unconfirmed_submit()
+        self.store.execute(command('confirm_not_accepted', proof))
+        self.perform('prepare')
+        self.assertNotEqual(self.request['request_digest'], proof['request_digest'])
+        self.status = self.failed_status(self.request)
+        query = self.queue('query')
+        with self.assertRaises(ControlError) as failed:
+            self.adapter.perform(query)
+        self.assertEqual(failed.exception.code, 'CALL_UNKNOWN')
+        count = len(self.requests)
+        with self.assertRaises(ControlError) as mismatch:
+            self.adapter.reconcile(query)
+        self.assertEqual(mismatch.exception.code, 'IDENTITY_CONFLICT')
+        self.assertEqual(len(self.requests), count)
+        self.assertNotIn('observation', self.store.get_action(query)['response'])
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 0)
+
+    def test_query_queued_before_identical_resubmission_can_confirm_later_dispatch(self):
+        self.perform('prepare')
+        proof = self.unconfirmed_submit()
+        query = self.queue('query')
+        self.store.execute(command('confirm_not_accepted', proof))
+        self.unconfirmed_submit()
+        self.status = self.failed_status(proof)
+        self.adapter.perform(query)
+        self.assertEqual(self.store.get_run('example')['attempt']['observation']['evidence_ref'], 'cli:' + query)
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
+        self.store.execute(command('revise', dict(run_id='example', expected_revision=1, plan=self.spec['plan'])))
+        self.assertEqual(self.store.get_run('example')['revision'], 2)
+
     def test_query_before_submit_cannot_become_an_observation_after_submit(self):
         self.perform('prepare')
         self.handler = self.missing_status
@@ -859,9 +975,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.store.get_revision('example', 1), original)
         self.assertEqual(len(self.requests), calls)
 
-    def sealed(self, *, extra_change=False):
+    def make_sealed_status(self, *, extra_change=False):
         from local_hand_jobs.evidence import EvidenceStore,FrozenSnapshot,QuiescenceProof
-        self.perform('prepare');self.perform('submit')
         state=self.store.get_run('example');plan=state['plan'];operation=self.request['operation_id']
         workspace=dict(schema_version='lh-workspace-edit-v1',scope='TASK_OWNED_COPY',original_modified=False,
             read_back_verified=True,validation_succeeded=True,edited_file_unchanged_by_validation=True,
@@ -886,6 +1001,10 @@ class AdapterTests(unittest.TestCase):
         self.status=dict(operation_id=operation,request_digest=self.request['request_digest'],lifecycle='TERMINAL',phase='EXITED',outcome='SUCCEEDED',evidence='SEALED',observed_at=1.25,
             exit_proof=dict(future_start_blocked=True,tree_exited=True,writers_stopped=True,collectors_stopped=True,effects_checked=True),
             seal_refs=[{k:descriptor[k] for k in ('seal_id','seal_sha256')}])
+
+    def sealed(self, *, extra_change=False):
+        self.perform('prepare');self.perform('submit')
+        self.make_sealed_status(extra_change=extra_change)
         action=self.perform('query')
         evidence=self.adapter.download(action,self.root/'download')
         archive_command = getattr(self, 'archive_command', [sys.executable,'-I','-B','-m','local_hand_jobs.artifact_archive'])
@@ -1275,6 +1394,42 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(self.artifacts.archive('example', evidence), archived)
             run.assert_not_called()
         self.assertEqual(self.store.get_run('example'), state)
+
+    def matching_seals_across_submit(self):
+        self.perform('prepare')
+        self.make_sealed_status()
+        old = self.delayed_status()
+        self.unconfirmed_submit()
+        self.adapter.reconcile(old)
+        current = self.perform('query')
+        self.assertEqual(self.adapter.calls.read(old), self.adapter.calls.read(current))
+        return old, current
+
+    def test_download_rejects_identical_sealed_status_from_before_submit(self):
+        old, current = self.matching_seals_across_submit()
+        count = len(self.requests)
+        with self.assertRaises(ControlError) as rejected:
+            self.adapter.download(old, self.root/'old')
+        self.assertEqual(rejected.exception.code, 'CONFLICT')
+        self.assertEqual(len(self.requests), count)
+        self.assertFalse((self.root/'old').exists())
+        self.adapter.download(current, self.root/'fresh')
+
+    def test_new_archive_rechecks_submission_even_with_identical_seal(self):
+        old, current = self.matching_seals_across_submit()
+        evidence = self.adapter.download(current, self.root/'fresh')
+        path = self.root/'fresh'/'binding.json'
+        raw = retained(path)
+        path.write_bytes(model.canonical(dict(response_json(raw), action_id=old)))
+        artifacts = ArtifactAdapter(self.store, [sys.executable, '-I', '-B', '-m', 'local_hand_jobs.artifact_archive'],
+                                    self.root/'archive', self.root/'artifacts')
+        with patch.object(artifacts.calls, 'run', wraps=artifacts.calls.run) as invoke:
+            with self.assertRaises(ControlError) as rejected:
+                artifacts.archive('example', evidence)
+            self.assertEqual(rejected.exception.code, 'IDENTITY_CONFLICT')
+            invoke.assert_not_called()
+        path.write_bytes(raw)
+        self.assertTrue(artifacts.archive('example', evidence)['content_verified'])
 
     def test_download_rejects_result_from_another_call_even_for_identical_bytes(self):
         evidence = self.unarchived_evidence()

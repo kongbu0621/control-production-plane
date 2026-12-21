@@ -197,7 +197,7 @@ class ControlStore:
         return result
 
     @staticmethod
-    def _prepared_from_history(db, state):
+    def _prepared_from_history(db, state, *, before=None):
         """Read the latest effective preparation in dispatch order, not queue order.
 
         Legacy stores can retain a READY cache after a later non-ready response.
@@ -206,8 +206,8 @@ class ControlStore:
         rows = db.execute("""SELECT json_extract(e.body,'$.action_id'), a.run_id, a.document
             FROM events e LEFT JOIN actions a
             ON a.action_id=json_extract(e.body,'$.action_id')
-            WHERE e.run_id=? AND e.operation='dispatch' ORDER BY e.seq DESC""",
-            (state["run_id"],))
+            WHERE e.run_id=? AND e.operation='dispatch' AND (? IS NULL OR e.seq<?)
+            ORDER BY e.seq DESC""", (state["run_id"], before, before))
         for action_id, run_id, document in rows:
             # An inner join or filtering by action fields can hide a broken
             # link and make an older READY appear current. Check before filtering.
@@ -254,6 +254,51 @@ class ControlStore:
         m.require(self._prepared_from_history(db, state) == request,
                   "Prepared request is not backed by current preparation history", "NOT_READY")
         return request
+
+    @staticmethod
+    def _dispatch_position(db, state, action_id):
+        rows = db.execute("""SELECT seq FROM events WHERE run_id=? AND operation='dispatch'
+            AND json_extract(body,'$.action_id')=? LIMIT 2""", (state['run_id'], action_id)).fetchall()
+        m.require(len(rows) == 1, 'Expected one original dispatch', 'STORE_INVALID')
+        return rows[0][0]
+
+    @classmethod
+    def _submission(cls, db, state, *, before=None):
+        """A new READY does not change the request actually sent to the executor."""
+        # Identify submissions from their original queue events, then order by
+        # dispatch. A missing action must not expose an earlier submission.
+        run_id, attempt_id = state['run_id'], state['attempt']['attempt_id']
+        row = db.execute("""SELECT seq, json_extract(body,'$.action_id') FROM events
+            WHERE run_id=? AND operation='dispatch' AND (? IS NULL OR seq<?)
+              AND json_extract(body,'$.action_id') IN (
+                  SELECT json_extract(body,'$.action_id') FROM events
+                  WHERE run_id=? AND operation='queue' AND json_extract(body,'$.attempt_id')=?
+                    AND json_extract(body,'$.kind')='submit')
+            ORDER BY seq DESC LIMIT 1""", (run_id, before, before, run_id, attempt_id)).fetchone()
+        if row is None:
+            return 0, None
+        position, action_id = row
+        action = cls._action(db, action_id)
+        m.require(action['action_id'] == action_id and action['run_id'] == run_id
+                  and action['attempt_id'] == attempt_id and action['kind'] == 'submit',
+                  'Submission history differs from run', 'STORE_INVALID')
+        m.prepared(action['payload'], state)
+        return position, action['payload']
+
+    @classmethod
+    def _query_request(cls, db, state, action_id):
+        position = cls._dispatch_position(db, state, action_id)
+        _, request = cls._submission(db, state, before=position)
+        return request or cls._prepared_from_history(db, state, before=position)
+
+    @classmethod
+    def _superseded(cls, db, state, action_id):
+        if action_id is None:
+            return False  # An explicit operator observation has its own event.
+        position, request = cls._submission(db, state)
+        m.require(request is not None or not state['attempt']['submission_recorded'],
+                  'Missing submission dispatch', 'STORE_INVALID')
+        return cls._dispatch_position(db, state, action_id) < position
 
     @contextmanager
     def _reading(self):
@@ -742,7 +787,8 @@ class ControlStore:
             conflicts.append(dict(revision=revision, attempt_id=attempt["attempt_id"],
                 operation_id=attempt["operation_id"], reason=reason,
                 blocks_other_runs=not exited and not cls._stopped_binding(original),
-                query_allowed=attempt["prepared_request"] is not None and reason != "UNEXPECTED_EXECUTION"))
+                query_allowed=reason != "UNEXPECTED_EXECUTION" and (
+                    attempt["prepared_request"] is not None or cls._submission(db, original)[1] is not None)))
         m.require(not attempts, "Original revision missing for retained execution", "STORE_INVALID")
         return conflicts
 
@@ -804,7 +850,7 @@ class ControlStore:
         replacing = incoming is not None and retained and retained['exited']
         previous = cls._observation_source(db, retained) if replacing else None
         attempt_id = state['attempt']['attempt_id']
-        rows = db.execute("""SELECT e.operation, json_extract(e.body,'$.action_id'),
+        rows = db.execute("""SELECT e.operation, json_extract(e.body,'$.action_id'), json_extract(a.document,'$.kind'),
                     json_extract(a.document,'$.response.observation.remote_state'),
                     json_extract(a.document,'$.response.observation.outcome'),
                     json_extract(a.document,'$.response.observation.evidence_state'),
@@ -814,7 +860,7 @@ class ControlStore:
                     (e.operation='dispatch' AND json_extract(a.document,'$.attempt_id')=?) OR
                     (e.operation='observe' AND json_extract(e.body,'$.attempt_id')=?))
                 ORDER BY e.seq DESC""", (state['run_id'], attempt_id, attempt_id))
-        for operation, dispatched, remote, outcome, evidence, exit_type in rows:
+        for operation, dispatched, kind, remote, outcome, evidence, exit_type in rows:
             if operation == 'observe':
                 if source is None:
                     return True
@@ -822,6 +868,8 @@ class ControlStore:
                     return False
             elif dispatched == source:
                 return True
+            elif source and kind == 'submit':
+                return False  # A cached status from before this submission cannot prove its exit.
             elif remote == 'RUNNING' or dispatched == previous:
                 return False
             elif remote == 'TERMINAL':
@@ -842,19 +890,20 @@ class ControlStore:
         return False
 
     @classmethod
-    def _confirmed_query_exit(cls, state, action):
+    def _confirmed_query_exit(cls, state, action, *, request=None):
         attempt = state['attempt']
+        request = request or attempt['prepared_request']
         response = action['response']
         if not (action['kind'] == 'query' and action['state'] == 'RESPONDED' and action['call_closed'] is True
                 and action['payload'] == {'operation_id': attempt['operation_id']}
                 and isinstance(response, dict)
                 and set(response) in ({'observation'}, {'observation', 'call_id', 'response_sha256'})
                 and response.get('call_id', action['action_id']) == action['action_id']
-                and attempt['prepared_request'] is not None):
+                and request is not None):
             return False
         observed = response['observation']
         try:
-            cls._validate_observation(state, observed)
+            cls._validate_observation(state, observed, request=request)
             if 'call_id' in response:
                 m.sha(response['response_sha256'])
                 m.require(observed['evidence_ref'] == 'cli:' + action['action_id'],
@@ -874,7 +923,7 @@ class ControlStore:
         # crash between them must not hide execution already present in a reply.
         attempt = state['attempt']
         dispatches = None
-        latest, result = 0, None
+        latest, newest = 0, None
         for action_id, raw in db.execute("""SELECT action_id,document FROM actions
                 WHERE run_id=? AND json_extract(document,'$.attempt_id')=?
                 AND json_type(document,'$.response.observation') IS NOT NULL""",
@@ -894,13 +943,16 @@ class ControlStore:
                 continue
             # Queue order, response delivery and close_call may all be out of
             # order. Only the latest relevant dispatch can establish exit.
-            latest, result = position, 'UNRESOLVED'
+            latest, newest = position, action
+        if newest is not None:
             # A late status after release cannot reopen this attempt. A
             # confirmed exit for the original task can still unblock other runs.
-            if cls._confirmed_query_exit(state, action):
-                result = 'EXITED'
-        if result is not None:
-            return result
+            submitted, request = cls._submission(db, state)
+            if newest['kind'] != 'query' or latest <= submitted:
+                return 'UNRESOLVED'
+            request = request or cls._prepared_from_history(db, state, before=latest)
+            return ('EXITED' if request and cls._confirmed_query_exit(state, newest, request=request)
+                    else 'UNRESOLVED')
         positive = db.execute("""SELECT 1 FROM events WHERE run_id=? AND operation='observe'
             AND json_extract(body,'$.attempt_id')=? AND
             (json_extract(body,'$.remote_state')!='NOT_FOUND'
@@ -1048,12 +1100,14 @@ class ControlStore:
         raise ControlError('STORE_INVALID', 'Original query dispatch missing')
 
     @staticmethod
-    def _validate_observation(state, body):
+    def _validate_observation(state, body, *, request=None):
         m.fields(body, "run_id attempt_id operation_id request_digest remote_state outcome exited evidence_state evidence_ref")
         attempt = state["attempt"]
+        request = request or attempt["prepared_request"]
         m.require(body["run_id"] == state["run_id"] and body["attempt_id"] == attempt["attempt_id"]
                   and body["operation_id"] == attempt["operation_id"]
-                  and body["request_digest"] == attempt["prepared_request"]["request_digest"], "Observation identity mismatch", "IDENTITY_CONFLICT")
+                  and request is not None and body["request_digest"] == request["request_digest"],
+                  "Observation identity mismatch", "IDENTITY_CONFLICT")
         m.identity(body["evidence_ref"])
         m.require(body["remote_state"] in ("NOT_FOUND", "RUNNING", "TERMINAL"), "Invalid remote state")
         m.require(body["outcome"] in ("UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED"), "Invalid outcome")
@@ -1068,8 +1122,10 @@ class ControlStore:
         attempt = state["attempt"]
         m.require(attempt["submission_recorded"] and attempt["prepared_request"], "No original submission to observe", "NOT_READY")
         self._validate_observation(state, body)
+        m.require(not self._superseded(db, state, self._observation_source(db, body)),
+                  "Status predates the current submission", "CONFLICT")
         old = attempt["observation"]
-        if old and old["exited"]:
+        if old and old["exited"] and not self._superseded(db, state, self._observation_source(db, old)):
             m.require(body["exited"] and body["remote_state"] == old["remote_state"]
                       and (old["outcome"] == "UNKNOWN" or body["outcome"] == old["outcome"]),
                       "Observation conflicts with retained terminal result", "CONFLICT")

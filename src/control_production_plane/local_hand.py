@@ -238,6 +238,12 @@ class LocalHandAdapter:
                 summary["request"] = request
         else:
             request = state["attempt"]["prepared_request"]
+            if action["kind"] == "query":
+                with self.store._reading() as db:
+                    db.execute("BEGIN")
+                    # perform() can hold a queued snapshot even after dispatch.
+                    if self.store._action(db, action["action_id"])["state"] != "QUEUED":
+                        request = self.store._query_request(db, state, action["action_id"])
             m.require(request is not None and value.get("request_digest") == request["request_digest"],
                       "Status differs from original request", "IDENTITY_CONFLICT")
             m.require(value.get("lifecycle") in ("ACCEPTED", "RUNNING", "RECONCILE_REQUIRED", "TERMINAL")
@@ -292,6 +298,11 @@ class LocalHandAdapter:
         if not state["attempt"]["submission_recorded"] or action["attempt_id"] != state["attempt"]["attempt_id"]:
             return
         observation = response.get("observation")
+        if observation:
+            with self.store._reading() as db:
+                db.execute("BEGIN")
+                if self.store._superseded(db, state, action_id):
+                    return  # Keep the original response, not a new observation.
         missing_query = None
         if response.get("remote_error") == "NOT_FOUND" and action["kind"] == "query":
             missing_query = action_id
@@ -346,6 +357,10 @@ class LocalHandAdapter:
         m.require(m.canonical(summary) == m.canonical(action["response"]),
                   "No matching confirmed status bytes", "IDENTITY_CONFLICT")
         seal = successful_job_seal(value)
+        with self.store._reading() as db:
+            db.execute("BEGIN")
+            m.require(not self.store._superseded(db, state, action_id),
+                      "Status predates the current submission", "CONFLICT")
         self.preflight(state, "query")
         operation = value["operation_id"]
         artifacts, cursor, catalog, seen = [], None, None, set()

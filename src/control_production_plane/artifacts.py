@@ -348,6 +348,8 @@ class ArtifactAdapter:
                       and action["payload"]["operation_id"] == attempt["operation_id"]
                       and action["state"] == "RESPONDED" and action["call_closed"] is True,
                       "Download requires the original completed status action", "IDENTITY_CONFLICT")
+            m.require(not self.store._superseded(db, current, action_id),
+                      "Downloaded status predates the current submission", "IDENTITY_CONFLICT")
             response = action["response"]
             m.require(isinstance(response, dict) and response.get("call_id") == action_id
                       and response.get("response_sha256") == digest,

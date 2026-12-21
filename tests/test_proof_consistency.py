@@ -275,6 +275,71 @@ class ProofConsistencyTests(unittest.TestCase):
                                                       action_id=query, kind=kind)))
         return query
 
+    def superseded_query(self):
+        submit = self.failed_submit()
+        gap = self.fixture.queue('query')
+        self.store.perform(gap, self.fixture.spec['binding'], lambda p:
+                           dict(response={'transport_error': 'Delayed'}, call_closed=True))
+        self.prove(submit)
+        self.failed_submit()
+        self.late_status(gap, self.fixture.observation())
+        return self.store.get_action(gap)['response']['observation']
+
+    def test_explicit_observe_cannot_promote_superseded_cli_result(self):
+        old = self.superseded_query()
+        before = self.store.get_run('example')
+        with self.assertRaises(ControlError) as rejected:
+            self.store.execute(core.command('observe', old))
+        self.assertEqual(rejected.exception.code, 'CONFLICT')
+        self.assertEqual(self.store.get_run('example'), before)
+
+    def test_legacy_exit_before_resubmission_requires_fresh_status(self):
+        old = self.superseded_query()
+        # Model a cache saved by the earlier controller on receipt of a late reply.
+        with self.store._connection() as db:
+            state = self.store._load(db, 'example')
+            state['attempt']['observation'] = old
+            self.store._save(db, state)
+            db.commit()
+        self.store = core.open_store(self.fixture.path)
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.store.execute(core.command('create', core.sample('separate')))
+        waiting = self.fixture.queue('prepare', 'separate')
+        with self.assertRaises(ControlError):
+            self.store.perform(waiting, state['binding'], core.ready)
+        with self.assertRaises(ControlError):
+            self.store.execute(core.command('revise', dict(run_id='example', expected_revision=1, plan=state['plan'])))
+        running = self.fixture.observation(remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.store.execute(core.command('observe', running))
+        self.assertEqual(self.store.get_run('example')['attempt']['observation'], running)
+        self.store.execute(core.command('observe', self.fixture.observation(outcome='CANCELLED')))
+        self.store.perform(waiting, state['binding'], core.ready)
+
+    def test_original_query_survives_failed_repreparation_and_revision(self):
+        submit = self.failed_submit()
+        original = self.fixture.observation()
+        gap = self.fixture.queue('query')
+        binding = self.fixture.spec['binding']
+        self.store.perform(gap, binding, lambda p: dict(response={'transport_error': 'Delayed'}, call_closed=True))
+        self.prove(submit)
+        self.store.perform(self.fixture.queue('prepare'), binding, lambda p:
+                           dict(response={'state': 'FAILED'}, call_closed=True))
+        self.store.execute(core.command('revise', dict(run_id='example', expected_revision=1, plan=self.fixture.spec['plan'])))
+        frozen = self.store.get_revision('example', 1)
+        self.assertIsNone(frozen['attempt']['prepared_request'])
+        self.late_status(gap, original, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        conflict, = self.store.recover('example')['historical_conflicts']
+        self.assertTrue(conflict['query_allowed'])
+        self.assertTrue(conflict['blocks_other_runs'])
+        self.store.perform(self.old_query(original), binding, lambda p:
+                           dict(response={'observation': original}, call_closed=True))
+        result, = self.store.recover('example')['historical_conflicts']
+        self.assertEqual(result['reason'], 'UNEXPECTED_EXECUTION')
+        self.assertFalse(result['blocks_other_runs'])
+        self.assertFalse(result['query_allowed'])
+        self.assertEqual(self.store.get_revision('example', 1), frozen)
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 0)
+
     def test_late_old_running_holds_queued_submit_until_exact_query(self):
         gap, original, old = self.revised_query()
         self.fixture.prepare()
