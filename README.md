@@ -33,7 +33,7 @@
 | Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
 | Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
 | Public | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 模型服务配置、调用身份、协议、用量、预算、取消及恢复；不接管业务质量和发布决定 |
-| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 准确内容、稳定身份、不可变版本、来源与读写回执；不决定知识是否生效 |
+| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存准确内容、稳定身份、不可变版本、来源和成功写入记录。读取返回当次结果，知识生效由业务决定 |
 
 经验库保存经验正文，Wiki 核心生成整理候选，K 管理正式运行知识生命周期，三者各有职责。具体业务语义由业务层定义，语义组件提供通用机制；P 与 Local Hand 按需使用，普通阅读与编辑不必经过它们。9 个仓库不意味着 9 个数据库：各组件通过明确接口操作所属记录，并引用准确内容版本。
 <!-- knowledge-collaboration:end -->
@@ -82,7 +82,7 @@
 
 Wiki 核心直接使用语义组件的轻量接口。这项依赖只发生在这两个包之间，本仓与它们的具体组合需要单独验收。应用负责材料权限、内容修订、术语含义和采用规则。组件分仓无需独立服务、重复数据库或共享可变业务状态。
 
-**知识采用与执行分开。** 查询到一条建议、登记采用、任务实际执行、结果通过验收是不同事实。遇到相反依据，保留各自版本和任务所用条件，由应用决定是否继续。执行回执丢失先核对原任务和尝试，不能从稿件或采用记录推定执行成功。
+**知识采用与执行分开。** 查询到一条建议、登记采用、任务实际执行、结果通过验收是不同事实。遇到相反依据，保留各自版本和任务所用条件，由应用决定是否继续。执行回执丢失先核对原任务和尝试。独立核对轮次可能成功，即使原任务已经取消。P 只凭[原任务状态和对应封存证据](docs/ADAPTERS.md#original-job)推进成果归档，验收仍由操作者明确决定。
 
 ## 完整设计与实现状态
 

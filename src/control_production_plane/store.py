@@ -831,6 +831,7 @@ class ControlStore:
                   and observed["evidence_state"] == "SEALED", "Candidate requires successful sealed execution", "NOT_READY")
         source = body["source"]
         m.require(type(source) is dict and source.get("schema_version") == "lh-artifact-source-v1"
+                  and "reconcile_id" not in source and ("outcome" not in source or source["outcome"] == "SUCCEEDED")
                   and source.get("producer") == state["binding"]["producer"]
                   and source.get("operation_id") == attempt["operation_id"]
                   and source.get("request_digest") == attempt["prepared_request"]["request_digest"],

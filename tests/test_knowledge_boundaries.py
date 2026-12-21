@@ -71,7 +71,13 @@ class KnowledgeBoundaryTests(unittest.TestCase):
             workspace=dict(schema_version='lh-workspace-edit-v1',source_ref=plan['source_ref'],source_commit=plan['source_commit'],relative_path=plan['relative_path'],
                 validation_ref=plan['validation_ref'],before_sha256=plan['expected_sha256'],after_sha256=hashlib.sha256(plan['content'].encode()).hexdigest(),
                 scope='TASK_OWNED_COPY',original_modified=False,read_back_verified=True,validation_succeeded=True,edited_file_unchanged_by_validation=True))
-        self.p.execute(command('candidate',dict(run_id='example',attempt_id=attempt['attempt_id'],artifact_id='synthetic:artifact',version_id='synthetic:version',source=source,readback_ref='synthetic:readback',receipt_sha256='c'*64)))
+        candidate_input = dict(run_id='example', attempt_id=attempt['attempt_id'], artifact_id='synthetic:artifact',
+            version_id='synthetic:version', source=source, readback_ref='synthetic:readback', receipt_sha256='c'*64)
+        for conflict in (dict(reconcile_id='demo:round'), dict(outcome='FAILED')):
+            with self.assertRaises(ControlError) as error:
+                self.p.execute(command('candidate', dict(candidate_input, source=dict(source, **conflict))))
+            self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+        self.p.execute(command('candidate', candidate_input))
         candidate=self.p.get_run('example')['attempt']['candidate']
         decision=dict(run_id='example',attempt_id=attempt['attempt_id'],candidate_digest=model.digest(candidate),actor='example:reviewer',decision='ACCEPT',reason='Synthetic bounded acceptance',
             checks=[dict(condition=c,passed=True,evidence_ref='synthetic:evidence') for c in state['goal']['acceptance']])

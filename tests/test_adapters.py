@@ -1,5 +1,6 @@
 """Real local CLI/SQLite/Ledger integration with a synthetic Unix service."""
 import copy
+from dataclasses import replace
 import hashlib
 import importlib.util
 import json
@@ -207,6 +208,65 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(self.store.get_run('example')['attempt']['observation']['exited'])
         self.assertEqual(self.store.get_run('example')['attempt']['observation']['outcome'],'UNKNOWN')
 
+    def test_round_result_cannot_close_job_or_become_knowledge_feedback(self):
+        from control_production_plane.knowledge import feedback_material
+        self.perform('prepare')
+        self.perform('submit')
+        rid = str(uuid.uuid4())
+        self.status = dict(operation_id=self.request['operation_id'], request_digest=self.request['request_digest'],
+            lifecycle='TERMINAL', phase='EXITED', outcome='SUCCEEDED', evidence='SEALED', reconcile_id=rid,
+            exit_proof=dict(future_start_blocked=True, tree_exited=True, writers_stopped=True,
+                            collectors_stopped=True, effects_checked=True, exit_code=0),
+            seal_refs=[dict(seal_id='round-seal', seal_sha256='a'*64)])
+        action = self.queue('query')
+        with self.assertRaises(ControlError) as failed:
+            self.adapter.perform(action)
+        self.assertEqual(failed.exception.code, 'CALL_UNKNOWN')
+        self.assertTrue(self.store.get_action(action)['call_closed'])
+        self.assertEqual(response_json(self.adapter.calls.read(action)), self.status)
+        calls = len(self.requests)
+        with self.assertRaises(ControlError) as replay:
+            self.adapter.reconcile(action)
+        self.assertEqual(replay.exception.code, 'IDENTITY_CONFLICT')
+        self.assertEqual(len(self.requests), calls)
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        state = self.store.get_run('example')
+        usage = dict(consumer_ref='demo:p', task_ref='demo:task', context={})
+        feedback = feedback_material(self.store.identity['store_id'], state, usage, 'synthetic')
+        self.assertEqual(feedback['claimed_outcome'], 'UNKNOWN')
+        self.assertFalse(state['attempt']['observation']['exited'])
+        del self.status['reconcile_id']
+        self.status.update(outcome='CANCELLED', evidence='STAGING', seal_refs=[],
+            reconciliations=[dict(reconcile_id=rid, lifecycle='TERMINAL', outcome='SUCCEEDED')])
+        self.perform('query')
+        self.assertEqual(self.store.get_run('example')['attempt']['observation']['outcome'], 'CANCELLED')
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_contradictory_publication_proof_cannot_become_a_job_observation(self):
+        self.perform('prepare')
+        self.perform('submit')
+        proof = dict(future_start_blocked=True, tree_exited=True, writers_stopped=True)
+        ref = dict(seal_id='original-seal', seal_sha256='a'*64)
+        valid = dict(operation_id=self.request['operation_id'], request_digest=self.request['request_digest'],
+            lifecycle='TERMINAL', phase='EXITED', outcome='SUCCEEDED', evidence='SEALED',
+            exit_proof=proof, seal_refs=[ref])
+        original = self.store.get_run('example')['attempt']['observation']
+        for change in (dict(reconcile_id=None), dict(exit_proof=dict(proof, exit_code=False)),
+                       dict(exit_proof=dict(proof, collectors_stopped=False)),
+                       dict(exit_proof=dict(proof, effects_checked=False)),
+                       dict(seal_refs=[dict(ref, reconcile_id=None)]), dict(seal_refs=[ref, ref])):
+            with self.subTest(change=change):
+                self.status = dict(valid, **change)
+                with self.assertRaises(ControlError) as failed:
+                    self.perform('query')
+                self.assertEqual(failed.exception.code, 'CALL_UNKNOWN')
+                self.assertEqual(self.store.get_run('example')['attempt']['observation'], original)
+        self.status = valid
+        self.perform('query')
+        observed = self.store.get_run('example')['attempt']['observation']
+        self.assertTrue(observed['exited'])
+        self.assertEqual(observed['outcome'], 'SUCCEEDED')
+
     def test_capability_and_source_drift_block_before_dispatch(self):
         action=self.queue('prepare')
         for target,key,value in ((self.caps,'policy_digest','0'*64),(self.spec['plan'],'source_commit','8'*40)):
@@ -376,7 +436,8 @@ class AdapterTests(unittest.TestCase):
             QuiescenceProof('synthetic-owned-execution',7,True,True,True,True),{'request_digest':self.request['request_digest']},
             broker_events=({'seq':7,'namespace':'job','id':operation,'kind':'EXECUTION_EXIT',
                             'observed_at':1,'data_json':'{"outcome":"SUCCEEDED"}'},))
-        self.evidence_store=EvidenceStore(self.root/'sealed-store',snapshot_provider=lambda _:snapshot,
+        self.snapshot = snapshot
+        self.evidence_store=EvidenceStore(self.root/'sealed-store',snapshot_provider=lambda _:self.snapshot,
             register_seal=lambda r:registered.update({r['seal_id']:r['seal_sha256']}),
             is_registered=lambda name,digest:registered.get(name)==digest,authorize=lambda principal,op:None)
         self.evidence_store.seal(operation)
@@ -643,6 +704,64 @@ class AdapterTests(unittest.TestCase):
         with patch.object(ArtifactAdapter, 'archive', return_value=None):
             evidence, _ = self.sealed()
         return evidence
+
+    def test_round_seal_cannot_replace_job_in_mixed_evidence_catalog(self):
+        evidence = self.unarchived_evidence()
+        rid, operation = str(uuid.uuid4()), self.request['operation_id']
+        self.snapshot = replace(self.snapshot, reconcile_id=rid, event_seq=9,
+            previous_seal_id=evidence['seal']['seal_id'], quiescence=replace(self.snapshot.quiescence, event_seq=9),
+            broker_events=(dict(seq=9, namespace='reconcile', id=rid, kind='OBSERVATION_EXIT',
+                                observed_at=2, data_json='{}'),))
+        seal = self.evidence_store.seal(operation)
+        ref = {key:seal[key] for key in ('seal_id', 'seal_sha256')}
+        self.status['reconciliations'] = [dict(reconcile_id=rid, lifecycle='TERMINAL', outcome='SUCCEEDED')]
+        self.status['seal_refs'] = [ref]
+        action = self.perform('query')
+        with self.assertRaises(ControlError) as error:
+            self.adapter.download(action, self.root/'wrong-download')
+        self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+        self.assertFalse((self.root/'wrong-download').exists())
+        # An older downloader could return all three authentic files of the round.
+        root = self.root/'round'
+        root.mkdir(mode=0o700)
+        for name, filename in (('zip','evidence.zip'), ('seal','seal.json'), ('manifest','manifest.json')):
+            publish(root/('evidence.'+name), retained(self.evidence_store.root/ref['seal_id']/filename))
+        raw = model.canonical(self.status)
+        publish(root/'status.json', raw)
+        wrong = dict(evidence, seal=ref, directory=str(root), status_sha256=hashlib.sha256(raw).hexdigest())
+        with self.assertRaises(ControlError) as error:
+            self.artifacts.archive('example', wrong)
+        self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        self.assertFalse((self.artifacts.root/attempt/'archive.json').exists())
+        self.status.update(seal_refs=[evidence['seal']], event_seq=8)
+        correct = self.adapter.download(self.perform('query'), self.root/'job')
+        result = self.artifacts.archive('example', correct)
+        self.assertTrue(result['content_verified'])
+        self.assertEqual(correct['seal'], evidence['seal'])
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_readback_checks_job_identity_even_with_consistent_receipt(self):
+        evidence, archived = self.sealed()
+        root = self.root/'checked'
+        read = self.artifacts.read('example', artifact_id=archived['artifact_id'],
+            version_id=archived['version_id'], output=root)
+        state = self.store.get_run('example')
+        receipt = response_json(retained(self.artifacts.root/state['attempt']['attempt_id']/'receipt.json'))
+        for label, status, source in (
+                ('round', dict(self.status, reconcile_id=str(uuid.uuid4())), {}),
+                ('proof', dict(self.status, exit_proof=dict(self.status['exit_proof'], exit_code=1)), {}),
+                ('outcome', self.status, dict(outcome='FAILED')),
+                ('source round', self.status, dict(reconcile_id=str(uuid.uuid4()))),
+                ('before publication', dict(self.status, event_seq=7), {})):
+            reply = copy.deepcopy(read)
+            raw = model.canonical(status)
+            reply['source'].update(source, status_sha256=hashlib.sha256(raw).hexdigest())
+            for name, content in (('status.json', raw), ('source.json', model.canonical(reply['source']))):
+                (root/name).write_bytes(content)
+                reply['files'][name] = dict(size=len(content), sha256=hashlib.sha256(content).hexdigest())
+            with self.subTest(label=label), self.assertRaises(ControlError):
+                verify_readback(state, reply, root, evidence, dict(receipt, files=reply['files']))
 
     def test_existing_archive_keeps_first_snapshot_after_later_status_query(self):
         evidence = self.unarchived_evidence()
@@ -976,7 +1095,13 @@ class AdapterTests(unittest.TestCase):
         for key, value in (('operation_id',str(uuid.uuid4())), ('request_digest','0'*64),
                            ('lifecycle','RUNNING'), ('phase','BUSINESS'), ('outcome','FAILED'),
                            ('evidence','STAGING'), ('seal_refs', []), ('exit_proof', None),
-                           ('exit_proof', dict(status['exit_proof'],tree_exited=False))):
+                           ('reconcile_id', str(uuid.uuid4())), ('reconcile_id', None),
+                           ('event_seq', 7), ('event_seq', True), ('event_seq', 8.0),
+                           ('exit_proof', dict(status['exit_proof'],tree_exited=False)),
+                           ('exit_proof', dict(status['exit_proof'],collectors_stopped=False)),
+                           ('exit_proof', dict(status['exit_proof'],effects_checked=False)),
+                           ('exit_proof', dict(status['exit_proof'],exit_code=1)),
+                           ('exit_proof', dict(status['exit_proof'],exit_code=False))):
             cases.append((key, evidence, dict(status, **{key:value})))
         for label, description, wrong_status in cases:
             with self.subTest(label=label):
@@ -985,6 +1110,8 @@ class AdapterTests(unittest.TestCase):
                     directory = Path(tempfile.mkdtemp(prefix='wrong-status-'+label+'-', dir=self.root))
                     raw = json.dumps(wrong_status).encode()
                     publish(directory/'status.json', raw)
+                    for name in ('evidence.seal', 'evidence.manifest', 'evidence.zip'):
+                        publish(directory/name, retained(Path(evidence['directory'])/name))
                     description.update(directory=str(directory),status_sha256=hashlib.sha256(raw).hexdigest())
                 adapter = ArtifactAdapter(self.store, self.artifacts.command, self.artifacts.archive_store,
                                           Path(tempfile.mkdtemp(prefix='status-check-'+label+'-', dir=self.root)))

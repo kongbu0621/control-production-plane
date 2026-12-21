@@ -15,6 +15,39 @@ TOOLS = {"prepare": "lh_job_prepare", "submit": "lh_job_submit",
          "query": "lh_job_status", "cancel": "lh_job_cancel"}
 
 
+def _job_status(status):
+    """Return the job exit fact and, only on sealed success, its trusted seal."""
+    # A reconciliation has its own outcome under the same operation and
+    # request digest. The parent may still include a reconciliations list.
+    m.require("reconcile_id" not in status, "Expected the original job status", "IDENTITY_CONFLICT")
+    proof = status.get("exit_proof")
+    terminal = status.get("lifecycle") == "TERMINAL"
+    exited = (terminal and status.get("phase") == "EXITED" and isinstance(proof, dict)
+              and all(proof.get(k) is True for k in ("future_start_blocked", "tree_exited", "writers_stopped"))
+              and proof.get("collectors_stopped", True) is True)
+    if not terminal or status.get("outcome") != "SUCCEEDED" or status.get("evidence") != "SEALED":
+        return exited, None
+    m.require(exited, "Sealed success lacks job exit confirmation", "NOT_READY")
+    # The public exit code here describes seal publication, not the earlier
+    # business process. Older responses omit the optional proof fields.
+    code = proof.get("exit_code", 0)
+    m.require(proof.get("effects_checked", True) is True and type(code) is int and code == 0,
+              "Status contradicts successful evidence publication", "PROTOCOL_ERROR")
+    refs = status.get("seal_refs")
+    m.require(type(refs) is list and len(refs) == 1, "Expected one trusted seal", "PROTOCOL_ERROR")
+    seal = refs[0]
+    m.fields(seal, "seal_id seal_sha256")
+    m.identity(seal["seal_id"])
+    m.sha(seal["seal_sha256"])
+    return exited, seal
+
+
+def successful_job_seal(status):
+    _, seal = _job_status(status)
+    m.require(seal is not None, "Expected a successful sealed job", "NOT_READY")
+    return seal
+
+
 def contract():
     try:
         from local_hand_jobs import contract as api
@@ -176,9 +209,7 @@ class LocalHandAdapter:
                       and value.get("outcome") in ("PENDING", "UNKNOWN", "SUCCEEDED", "FAILED", "CANCELLED")
                       and value.get("evidence") in ("STAGING", "SEALED", "DURABILITY_UNKNOWN", "FAILED")
                       and type(value.get("phase")) is str, "Invalid task status", "PROTOCOL_ERROR")
-            proof = value.get("exit_proof")
-            exited = value["lifecycle"] == "TERMINAL" and value["phase"] == "EXITED" and isinstance(proof, dict) and all(
-                proof.get(k) is True for k in ("future_start_blocked", "tree_exited", "writers_stopped"))
+            exited, _ = _job_status(value)
             summary["observation"] = dict(run_id=state["run_id"], attempt_id=action["attempt_id"],
                 operation_id=value["operation_id"], request_digest=value["request_digest"],
                 remote_state="TERMINAL" if value["lifecycle"] == "TERMINAL" else "RUNNING",
@@ -263,13 +294,11 @@ class LocalHandAdapter:
         m.require(action["attempt_id"] == state["attempt"]["attempt_id"]
                   and action["kind"] in ("submit", "query", "cancel"), "Status action differs from current attempt", "CONFLICT")
         raw = self.calls.read(action_id)
-        m.require(sha(raw) == action["response"]["response_sha256"], "Status bytes changed", "IDENTITY_CONFLICT")
+        m.require(sha(raw) == (action["response"] or {}).get("response_sha256"),
+                  "No matching confirmed status bytes", "IDENTITY_CONFLICT")
         value = response_json(raw)
-        m.require(all(value.get(k) == v for k,v in dict(lifecycle="TERMINAL", phase="EXITED", outcome="SUCCEEDED", evidence="SEALED").items()),
-                  "Only successful sealed tasks can be archived", "NOT_READY")
+        seal = successful_job_seal(value)
         self._summary(action, value, response_json(retained(self.calls.root/action_id/'result.json')), sha(raw))
-        refs = value.get("seal_refs")
-        m.require(type(refs) is list and len(refs) == 1 and type(refs[0]) is dict, "Expected one trusted seal", "PROTOCOL_ERROR")
         operation = value["operation_id"]
         artifacts, cursor, catalog, seen = [], None, None, set()
         for _ in range(16):
@@ -287,12 +316,13 @@ class LocalHandAdapter:
             seen.add(cursor)
         else:
             raise m.ControlError("LIMIT", "Evidence page budget exhausted")
-        selected = [a for a in artifacts if a.get("seal_id") == refs[0].get("seal_id")]
+        selected = [a for a in artifacts if a.get("seal_id") == seal["seal_id"]]
         m.require(len(selected) == 3 and {a.get("role") for a in selected} == {"zip", "manifest", "seal"}
-                  and all(a.get("operation_id") == operation and a.get("seal_sha256") == refs[0].get("seal_sha256") for a in selected),
+                  and all(a.get("operation_id") == operation and a.get("reconcile_id") is None
+                          and a.get("seal_sha256") == seal["seal_sha256"] for a in selected),
                   "Manifest differs from trusted seal", "IDENTITY_CONFLICT")
         root = private_directory(directory)
-        for name, data in (("status.json", raw), ("binding.json", m.canonical(dict(action_id=action_id, status_sha256=sha(raw), seal=refs[0])))):
+        for name, data in (("status.json", raw), ("binding.json", m.canonical(dict(action_id=action_id, status_sha256=sha(raw), seal=seal)))):
             if (root/name).exists():
                 m.require(retained(root/name) == data, "Existing evidence binding differs", "CONFLICT")
             else:
@@ -314,4 +344,4 @@ class LocalHandAdapter:
                 m.require(retained(target, 16*1024*1024) == data, "Existing evidence file differs", "CONFLICT")
             else:
                 publish(target, data)
-        return dict(directory=str(root), status_sha256=sha(raw), operation_id=operation, seal=refs[0])
+        return dict(directory=str(root), status_sha256=sha(raw), operation_id=operation, seal=seal)

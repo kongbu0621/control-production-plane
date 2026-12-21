@@ -9,6 +9,7 @@ import zipfile
 
 from . import model as m
 from .calls import CliCalls, private_directory, publish, retained, response_json, sha
+from .local_hand import successful_job_seal
 
 
 ARCHIVE_FILES = {"evidence.zip", "evidence.manifest", "evidence.seal", "status.json", "source.json"}
@@ -45,31 +46,50 @@ def _evidence_description(value):
     return json.loads(m.canonical(value))
 
 
+def _job_manifest(files, status, seal):
+    try:
+        from local_hand_jobs.evidence_client import EvidenceError, verify_local_bundle
+    except ImportError as exc:
+        raise m.ControlError("DEPENDENCY_MISSING", "Install the verified Local Hand wheel in this environment") from exc
+
+    try:
+        manifest = verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
+            operation_id=status["operation_id"], seal_id=seal["seal_id"], seal_sha256=seal["seal_sha256"],
+            maximum=16*1024*1024)
+    except EvidenceError as exc:
+        raise m.ControlError("IDENTITY_CONFLICT", "Evidence does not match the trusted seal") from exc
+    # A valid seal can belong to a reconciliation of this very same job.
+    m.require(manifest.get("reconcile_id") is None
+              and manifest["bindings"].get("request_digest", status["request_digest"]) == status["request_digest"],
+              "Sealed evidence differs from the original job or request", "IDENTITY_CONFLICT")
+    if "event_seq" in status:
+        m.require(type(status["event_seq"]) is int and status["event_seq"] > manifest["event_seq"],
+                  "Job status does not follow the sealed execution", "IDENTITY_CONFLICT")
+    return manifest
+
+
 def _check_initial_status(state, evidence):
     """Reject a mistaken first input before it can freeze the archive binding.
 
     Existing intents keep their original snapshot. Completed receipts and public
     resume must remain usable after the downloaded source files are unavailable.
     """
-    raw = retained(Path(evidence["directory"])/'status.json')
+    root = Path(evidence["directory"])
+    raw = retained(root/'status.json')
     m.require(sha(raw) == evidence["status_sha256"], "Initial status digest differs", "IDENTITY_CONFLICT")
     status = response_json(raw)
     request = state["attempt"]["prepared_request"]
     m.require(request is not None and status.get("operation_id") == state["attempt"]["operation_id"]
               and status.get("request_digest") == request["request_digest"]
-              and status.get("seal_refs") == [evidence["seal"]]
-              and all(status.get(k) == v for k,v in dict(
-                  lifecycle="TERMINAL", phase="EXITED", outcome="SUCCEEDED", evidence="SEALED").items()),
+              and successful_job_seal(status) == evidence["seal"],
               "Initial status differs from this successful sealed task", "IDENTITY_CONFLICT")
-    proof = status.get("exit_proof")
-    m.require(type(proof) is dict and all(proof.get(k) is True for k in (
-        "future_start_blocked", "tree_exited", "writers_stopped")),
-        "Initial status does not confirm task exit", "NOT_READY")
+    files = {name: retained(root/name, 16*1024*1024 if name.endswith('.zip') else 4*1024*1024)
+             for name in ("evidence.zip", "evidence.manifest", "evidence.seal")}
+    _job_manifest(files, status, evidence["seal"])
 
 
 def verify_readback(state, reply, directory, trusted, receipt=None):
     """Validate the bytes actually consumed, not just a CLI success flag."""
-    from local_hand_jobs.evidence_client import verify_local_bundle
     root = private_directory(directory, create=False)
     m.require(reply.get("status") == "READ" and reply.get("content_verified") is True,
               "Archive read did not confirm content", "PROTOCOL_ERROR")
@@ -97,6 +117,7 @@ def verify_readback(state, reply, directory, trusted, receipt=None):
               "Read-back differs from the originally authenticated status and seal", "IDENTITY_CONFLICT")
     attempt, plan = state["attempt"], state["plan"]
     m.require(source == reply.get("source") and source.get("schema_version") == "lh-artifact-source-v1"
+              and "reconcile_id" not in source and source.get("outcome") == "SUCCEEDED"
               and source.get("producer") == state["binding"]["producer"]
               and source.get("operation_id") == attempt["operation_id"]
               and source.get("request_digest") == attempt["prepared_request"]["request_digest"]
@@ -104,11 +125,9 @@ def verify_readback(state, reply, directory, trusted, receipt=None):
               "Archived source differs from this run", "IDENTITY_CONFLICT")
     m.require(status.get("operation_id") == source["operation_id"]
               and status.get("request_digest") == source["request_digest"]
-              and all(status.get(k) == v for k,v in dict(lifecycle="TERMINAL",phase="EXITED",outcome="SUCCEEDED",evidence="SEALED").items())
-              and status.get("seal_refs") == [{k:source[k] for k in ("seal_id", "seal_sha256")}],
+              and successful_job_seal(status) == trusted["seal"],
               "Archived status does not match the completed task", "IDENTITY_CONFLICT")
-    manifest = verify_local_bundle(files["evidence.zip"], files["evidence.manifest"], files["evidence.seal"],
-        operation_id=source["operation_id"], seal_id=source["seal_id"], seal_sha256=source["seal_sha256"], maximum=16*1024*1024)
+    manifest = _job_manifest(files, status, trusted["seal"])
     members = {entry["name"]:entry for entry in manifest["members"]}
     names = [name for name in members if name.endswith('/workspace-result.json')]
     m.require(len(names) == 1, "Expected one workspace result", "IDENTITY_CONFLICT")
