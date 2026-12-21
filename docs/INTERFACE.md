@@ -29,7 +29,7 @@ store = initialize("/absolute/private/new-control-store")
 | `store.get_action(action_id)` | 返回动作的原参数、下发边界、响应和调用闭合状态 |
 | `store.get_candidate(candidate_id)` | 读取本地学习候选及其来源、发送与准入状态 |
 | `store.events(run_id, *, after=0, limit=10)` | 按全库事件序号分页；每页最多 10 条，下一页用上一页最后一个序号 |
-| `store.recover(run_id)` | 一致读取运行、未闭合调用、待发动作和接续建议；不发出外部调用 |
+| `store.recover(run_id)` | 一致读取运行、未闭合调用、待发动作、存在冲突的旧修订和接续建议。不会发出外部调用 |
 | `store.executor()` | 上下文管理器，取得本控制存储的执行互斥；不持有长期 SQLite 写事务 |
 | `store.perform(action_id, observed_binding, invoke, *, preflight=None, knowledge=None)` | 持久记录下发边界后调用受信适配器一次，再记录响应；不自动重发 |
 
@@ -120,6 +120,16 @@ store = initialize("/absolute/private/new-control-store")
 同一尝试的适配器回执按动作下发顺序核对。若较晚下发的调用报告 `RUNNING`，即使 `observe` 与旧终态冲突而未写入，也须重新核实原任务退出。迟到的早期查询回执不能解除占用，也不能覆盖更新的退出证明。核实前，旧退出结论不能用于其他运行的准备或提交、修订计划、登记成果候选、新增 `ACCEPT` 或完成本次知识使用反馈。已有决定和反馈回执保留，独立维护停止证明仍按下述范围生效。
 
 当较晚的回执仍为 `TERMINAL`，却缺少明确的 `exited=true` 时，即使业务结果相同，也要暂停依赖旧退出证明的操作。只有 JSON 布尔值 `true` 表示确认退出。核实当前尝试时，重新查询原任务并记录有效退出观察。旧修订的迟到反馈按[知识接入边界](KNOWLEDGE.md#中断与边界)核对。
+
+若计划修订后才补到冲突回执，`recover` 额外返回 `historical_conflicts`，按修订顺序列出 `revision`、`attempt_id`、`operation_id`、`reason`、`blocks_other_runs` 和 `query_allowed`。有冲突时，同一运行暂停继续修订及新准备、提交的排队和下发。已排队动作在下发事务中复核，拒绝时不扣额度。当前任务的查询、取消不受影响。核对旧任务时，逐项查看此列表，当前任务的 `next_step` 不能代替旧任务的处理结果。
+
+| reason | 处理 |
+|---|---|
+| `EXIT_UNCONFIRMED` | 原任务可能还在运行。其他运行的准备、提交也暂停下发，已有匹配的独立维护停止证明时除外。 |
+| `RESULT_CONFLICT` | 进程已退出，原结果或封存结论有争议。其他运行仍可下发。 |
+| `UNEXPECTED_EXECUTION` | 原记录按未执行处理，后来却确认该任务曾执行并退出。保留原证明与额度，核对矛盾事实，不自动恢复同一运行的业务。 |
+
+当 `query_allowed` 为真时，可用该条目的原 `attempt_id` 显式排队 `query`。这只表示历史任务可作为查询目标，仍受本运行的总查询额度和动作上限约束。下发前再次核对冲突和原任务 ID。不能对旧尝试新发准备、提交或取消。具体步骤见[适配器说明](ADAPTERS.md#中断与失败接续)。
 
 若较晚下发的调用同样报告终态，但业务结果相反，或原成功结果已封存而新回执未确认封存，保留原观察和各次回执。`recover` 提示查询原任务，待取得与原结论一致的新证明后才可依赖该结果修订、登记候选、写入新的 `ACCEPT` 或发送反馈。两次均确认进程退出时，结果分歧本身不占用其他任务的执行位置。新增 `ACCEPT` 还须核对当前成功、退出和封存状态。
 

@@ -795,6 +795,50 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(len(self.requests), calls)
         self.assertEqual(event_history(), events)
 
+    def test_late_running_reconciliation_allows_only_original_status_query(self):
+        self.perform('prepare')
+        self.perform('submit')
+        running = self.respond('lh_job_status', dict(operation_id=self.request['operation_id']))
+        complete = dict(running, lifecycle='TERMINAL', phase='EXITED', outcome='FAILED',
+                        exit_proof=dict(future_start_blocked=True, tree_exited=True, writers_stopped=True))
+        self.status = complete
+        self.perform('query')
+        self.status = running
+        gap = self.queue('query')
+        with patch.object(self.adapter, '_summary', side_effect=ControlError('STORAGE_ERROR', 'Lost local read')):
+            with self.assertRaises(ControlError):
+                self.adapter.perform(gap)
+        self.assertTrue(self.store.get_action(gap)['call_closed'])
+        self.store.execute(command('revise', dict(run_id='example', expected_revision=1, plan=self.spec['plan'])))
+        old = self.store.get_revision('example', 1)
+        self.perform('prepare')
+        submit = self.queue('submit')
+        self.adapter.reconcile(gap)
+        del self.status
+        with self.assertRaises(ControlError) as held:
+            self.adapter.perform(submit)
+        self.assertEqual(held.exception.code, 'PENDING')
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+        self.assertEqual(self.store.get_action(submit)['state'], 'QUEUED')
+        state = self.store.get_run('example')
+        for status in (running, complete):
+            self.status = status
+            previous = len(self.requests)
+            query = str(uuid.uuid4())
+            self.store.execute(command('queue', dict(run_id='example', action_id=query,
+                attempt_id=old['attempt']['attempt_id'], kind='query')))
+            self.adapter.perform(query)
+            self.assertEqual([r['arguments'] for r in self.requests[previous:] if r['tool']=='lh_job_status'],
+                             [dict(operation_id=old['attempt']['operation_id'])])
+            self.assertEqual(self.store.get_run('example')['attempt'], state['attempt'])
+            self.assertEqual(self.store.get_revision('example', 1), old)
+        self.assertEqual(self.store.get_run('example')['counters']['queries'], state['counters']['queries'] + 2)
+        del self.status
+        self.adapter.perform(submit)
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 2)
+        self.assertEqual(self.store.get_run('example')['attempt']['observation']['operation_id'],
+                         state['attempt']['operation_id'])
+
     def test_old_query_response_reconciles_after_new_submission(self):
         self.check_late_status(*self.late_status('query', revise_twice=True))
 

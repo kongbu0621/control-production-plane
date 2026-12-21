@@ -364,6 +364,7 @@ class ControlStore:
             db.execute("BEGIN")
             state = self._load(db, run_id)
             pending = self._pending(db, run_id)
+            conflicts = self._historical_conflicts(db, state)
             queued = [r[0] for r in db.execute("SELECT action_id FROM actions WHERE run_id=? AND json_extract(document,'$.state')='QUEUED'", (run_id,))]
             attempt = state["attempt"]
             if attempt.get("maintenance_stop"):
@@ -376,11 +377,15 @@ class ControlStore:
                 next_step = "REVIEW_OBSERVED_RESULT" if history == "EXITED" else "QUERY_ORIGINAL_TASK"
             elif state["cancel"]:
                 next_step = "NO_NEW_SUBMISSION"
+            elif conflicts:
+                next_step = ("QUERY_ORIGINAL_TASK" if any(c["query_allowed"] for c in conflicts)
+                             else "REVIEW_OBSERVED_RESULT")
             elif pending:
                 next_step = "RECONCILE_ORIGINAL_PREPARATION"
             else:
                 next_step = "CONTINUE_UNSENT_PLAN"
             return {"run": state, "next_step": next_step,
+                    **({"historical_conflicts": conflicts} if conflicts else {}),
                     "pending_calls": [{"action_id": a["action_id"], "kind": a["kind"], "state": a["state"]} for a in pending],
                     "queued_actions": queued, "pending_knowledge_calls": [k for k, v in state.get("knowledge_calls", {}).items() if v["state"] == "PENDING"],
                     "external_calls_made": 0}
@@ -503,6 +508,7 @@ class ControlStore:
             and state["attempt"].get("decision", {}).get("decision") == "REJECT")))
         m.require(not state["cancel"] and revisable,
                   "Revise only before submission or after exited failure or rejected candidate", "NOT_READY")
+        self._require_clear_history(db, state)
         if observation and observation["exited"]:
             m.require(self._current_exit(db, state), "Recheck the original task before revision", "PENDING")
         elif not state["attempt"]["submission_recorded"]:
@@ -527,7 +533,8 @@ class ControlStore:
         m.require(type(body["kind"]) is str and body["kind"] in m.KINDS, "Unknown action kind")
         state = self._load(db, body["run_id"])
         attempt = state["attempt"]
-        m.require(body["attempt_id"] == attempt["attempt_id"], "Attempt changed", "CONFLICT")
+        if body["attempt_id"] != attempt["attempt_id"]:
+            attempt = self._historical_query(db, state, body)
         m.require(db.execute("SELECT 1 FROM actions WHERE action_id=?", (body["action_id"],)).fetchone() is None,
                   "Action already exists", "CONFLICT")
         count = db.execute("SELECT count(*) FROM actions WHERE run_id=?", (body["run_id"],)).fetchone()[0]
@@ -536,6 +543,7 @@ class ControlStore:
         if kind in ("prepare", "submit"):
             m.require(not state["cancel"] and not attempt["submission_recorded"] and not attempt.get("maintenance_stop"),
                       "New submission prohibited", "NOT_READY")
+            self._require_clear_history(db, state)
         if kind == "prepare":
             payload = {"operation_id": attempt["operation_id"], "kind": "workspace.edit",
                        "profile_ref": state["binding"]["profile_ref"], "inputs": m.inputs(state["plan"])}
@@ -561,7 +569,10 @@ class ControlStore:
         m.binding(body["observed_binding"])
         m.require(body["observed_binding"] == state["binding"], "Executor or archive binding differs", "IDENTITY_CONFLICT")
         m.require(action["state"] == "QUEUED", "Action cannot be redelivered", "CONFLICT")
-        m.require(action["attempt_id"] == state["attempt"]["attempt_id"], "Action belongs to an older attempt", "CONFLICT")
+        if action["attempt_id"] != state["attempt"]["attempt_id"]:
+            original = self._historical_query(db, state, action)
+            m.require(action["payload"] == {"operation_id": original["operation_id"]},
+                      "Query differs from original task", "IDENTITY_CONFLICT")
         kind = action["kind"]
         if kind in ("prepare", "submit"):
             m.require(isinstance(lease, _Lease), "Executor lease required", "LEASE_REQUIRED")
@@ -572,10 +583,12 @@ class ControlStore:
             # A previously unreadable query can be reconciled after a
             # no-start or non-acceptance proof, even after this action queued.
             self._require_no_execution_observed(db, state)
+            self._require_clear_history(db, state)
             m.require(time.time() < state["budget"]["deadline_utc"], "New execution deadline expired", "LIMIT")
             m.require(not [a for a in self._pending(db, state["run_id"]) if a["kind"] != "query"], "Original call is not closed", "PENDING")
             for other_id, document in db.execute("SELECT run_id,document FROM runs WHERE run_id!=?", (state["run_id"],)):
                 other = json.loads(document)
+                self._require_clear_history(db, other, independent=True)
                 m.require(self._current_exit(db, other, require_result=False) or self._stopped_binding(other)
                           or (not other["attempt"]["submission_recorded"]
                               and self._execution_history(db, other) != "UNRESOLVED"),
@@ -686,6 +699,67 @@ class ControlStore:
         action = self._action(db, body["action_id"])
         m.require(action["state"] == "QUEUED", "Preflight failure must precede dispatch", "CONFLICT")
         return {"run_id": action["run_id"], "action_id": action["action_id"], "state": "NOT_DISPATCHED"}
+
+    @classmethod
+    def _historical_conflicts(cls, db, state):
+        """Recheck late replies without updating immutable revision snapshots."""
+        if state["revision"] == 1:
+            return []
+        run_id = state["run_id"]
+        # Unsent plan edits without a retained execution reply need no scan
+        # of their dispatch history. A run has at most 100 revisions.
+        attempts = {row[0] for row in db.execute("""SELECT DISTINCT json_extract(document,'$.attempt_id')
+            FROM actions WHERE run_id=? AND json_type(document,'$.response.observation') IS NOT NULL""",
+            (run_id,))}
+        attempts.discard(state["attempt"]["attempt_id"])
+        conflicts = []
+        if not attempts:
+            return conflicts
+        for revision, raw in db.execute("SELECT revision,document FROM revisions WHERE run_id=? ORDER BY revision", (run_id,)):
+            if not attempts:
+                break
+            original = json.loads(raw)
+            attempt = original["attempt"]
+            if attempt["attempt_id"] not in attempts:
+                continue
+            attempts.remove(attempt["attempt_id"])
+            m.require(original["run_id"] == run_id and original["binding"] == state["binding"]
+                      and original["revision"] == revision == attempt["revision"],
+                      "Original attempt binding changed", "STORE_INVALID")
+            if attempt["submission_recorded"]:
+                if cls._current_terminal(db, original, historical=True):
+                    continue
+                exited = cls._current_terminal(db, original, historical=True, require_result=False)
+                reason = "RESULT_CONFLICT" if exited else "EXIT_UNCONFIRMED"
+            else:
+                # An exit can release other work, but cannot justify spending
+                # an attempt refunded on the basis of a non-execution proof.
+                history = cls._execution_history(db, original)
+                if history is None:
+                    continue
+                exited = history == "EXITED"
+                reason = "UNEXPECTED_EXECUTION" if exited else "EXIT_UNCONFIRMED"
+            conflicts.append(dict(revision=revision, attempt_id=attempt["attempt_id"],
+                operation_id=attempt["operation_id"], reason=reason,
+                blocks_other_runs=not exited and not cls._stopped_binding(original),
+                query_allowed=attempt["prepared_request"] is not None and reason != "UNEXPECTED_EXECUTION"))
+        m.require(not attempts, "Original revision missing for retained execution", "STORE_INVALID")
+        return conflicts
+
+    @classmethod
+    def _require_clear_history(cls, db, state, *, independent=False):
+        conflicts = cls._historical_conflicts(db, state)
+        blocked = any(c["blocks_other_runs"] for c in conflicts) if independent else bool(conflicts)
+        m.require(not blocked,
+                  "Recheck earlier executions for run " + state["run_id"], "PENDING")
+
+    @classmethod
+    def _historical_query(cls, db, state, action):
+        if action["kind"] == "query":
+            for conflict in cls._historical_conflicts(db, state):
+                if conflict["attempt_id"] == action["attempt_id"] and conflict["query_allowed"]:
+                    return conflict
+        raise ControlError("CONFLICT", "Only a disputed original task can be queried after revision")
 
     @classmethod
     def _require_no_execution_observed(cls, db, state):

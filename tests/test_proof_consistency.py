@@ -246,6 +246,227 @@ class ProofConsistencyTests(unittest.TestCase):
                            dict(response=dict(observation=self.fixture.observation()), call_closed=True))
         self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
 
+    def revised_query(self, *, released=False, stop=False, earlier=False):
+        submit = self.failed_submit()
+        if released:
+            self.prove(submit)
+        if stop:
+            self.stop()
+        original = self.fixture.observation()
+        if not (released or earlier):
+            self.store.execute(core.command('observe', original))
+        gap = self.fixture.queue('query')
+        self.store.perform(gap, self.fixture.spec['binding'], lambda p:
+                           dict(response={'transport_error': 'Delayed'}, call_closed=True))
+        if earlier:
+            self.store.execute(core.command('observe', original))
+        self.store.execute(core.command('revise', dict(run_id='example', expected_revision=1, plan=self.fixture.spec['plan'])))
+        return gap, original, self.store.get_revision('example', 1)
+
+    def late_status(self, gap, original, **changes):
+        value = dict(original, evidence_ref='cli:' + gap, **changes)
+        self.store.execute(core.command('respond', dict(action_id=gap, call_closed=True,
+            response=dict(observation=value, call_id=gap, response_sha256='f'*64))))
+
+    def old_query(self, original, kind='query'):
+        import uuid
+        query = str(uuid.uuid4())
+        self.store.execute(core.command('queue', dict(run_id='example', attempt_id=original['attempt_id'],
+                                                      action_id=query, kind=kind)))
+        return query
+
+    def test_late_old_running_holds_queued_submit_until_exact_query(self):
+        gap, original, old = self.revised_query()
+        self.fixture.prepare()
+        submit = self.fixture.queue('submit')
+        self.late_status(gap, original, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.store = core.open_store(self.fixture.path)
+        before = self.store.get_run('example')
+        calls = []
+        def invoke(payload):
+            calls.append(payload)
+            return dict(response={'accepted': True}, call_closed=True)
+        def blocked():
+            with self.assertRaises(ControlError) as held:
+                self.store.perform(submit, before['binding'], invoke)
+            self.assertEqual(held.exception.code, 'PENDING')
+            self.assertEqual(self.store.get_action(submit)['state'], 'QUEUED')
+            self.assertEqual(calls, [])
+        blocked()
+        self.assertEqual(self.store.get_run('example'), before)
+        for kind in ('prepare', 'submit', 'cancel'):
+            with self.assertRaises(ControlError):
+                self.old_query(original, kind)
+        for changes in (dict(operation_id='demo:other'), dict(request_digest='0'*64), dict(exited=1)):
+            self.store.perform(self.old_query(original), before['binding'], lambda p:
+                               dict(response=dict(observation=dict(original, **changes)), call_closed=True))
+            blocked()
+        q = self.old_query(original)
+        self.store.perform(q, before['binding'], lambda p: dict(response=dict(observation=original), call_closed=False))
+        blocked()
+        self.store.execute(core.command('close_call', dict(action_id=q, evidence_ref='demo:closed')))
+        with self.assertRaises(ControlError):
+            self.old_query(original)
+        self.store.perform(submit, before['binding'], invoke)
+        self.assertEqual(calls, [before['attempt']['prepared_request']])
+        self.assertEqual(self.store.get_revision('example', 1), old)
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 2)
+
+    def test_earlier_old_status_does_not_block_new_attempt(self):
+        gap, original, old = self.revised_query(earlier=True)
+        self.late_status(gap, original, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.assertEqual(self.store.recover('example')['next_step'], 'CONTINUE_UNSENT_PLAN')
+        with self.assertRaises(ControlError):
+            self.old_query(original)
+        self.fixture.submit()
+        self.assertEqual(self.store.get_revision('example', 1), old)
+
+    def test_late_old_unconfirmed_exit_holds_other_run_across_revisions(self):
+        gap, original, old = self.revised_query()
+        self.store.execute(core.command('revise', dict(run_id='example', expected_revision=2, plan=self.fixture.spec['plan'])))
+        spec = core.sample('separate')
+        self.store.execute(core.command('create', spec))
+        waiting = self.fixture.queue('prepare', 'separate')
+        self.late_status(gap, original, exited=False)
+        with self.assertRaises(ControlError) as held:
+            self.store.perform(waiting, spec['binding'], core.ready)
+        self.assertEqual(held.exception.code, 'PENDING')
+        advice = self.store.recover('example')
+        self.assertEqual(advice['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.assertEqual(advice['historical_conflicts'][0]['revision'], 1)
+        self.assertEqual(advice['historical_conflicts'][0]['attempt_id'], original['attempt_id'])
+        q = self.old_query(original)
+        self.store.perform(q, spec['binding'], lambda p: dict(response=dict(observation=original), call_closed=True))
+        self.store.perform(waiting, spec['binding'], core.ready)
+        self.assertNotIn('historical_conflicts', self.store.recover('example'))
+        self.assertEqual(self.store.get_revision('example', 1), old)
+
+    def test_old_outcome_conflict_blocks_same_run_but_not_independent_work(self):
+        gap, original, old = self.revised_query()
+        self.late_status(gap, original, outcome='CANCELLED')
+        with self.assertRaises(ControlError) as held:
+            self.fixture.queue('prepare')
+        self.assertEqual(held.exception.code, 'PENDING')
+        self.store.execute(core.command('create', core.sample('separate')))
+        self.store.perform(self.fixture.queue('prepare', 'separate'), old['binding'], core.ready)
+        stale = self.old_query(original)
+        self.store.perform(self.old_query(original), old['binding'], lambda p:
+                           dict(response=dict(observation=original), call_closed=True))
+        with self.assertRaises(ControlError):
+            self.store.perform(stale, old['binding'], lambda p: self.fail('Stale historical query dispatched'))
+        self.fixture.prepare()
+
+    def test_late_old_execution_cannot_be_bypassed_by_another_revision(self):
+        gap, original, old = self.revised_query()
+        self.late_status(gap, original, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        revise = core.command('revise', dict(run_id='example', expected_revision=2, plan=old['plan']))
+        with self.assertRaises(ControlError) as held:
+            self.store.execute(revise)
+        self.assertEqual(held.exception.code, 'PENDING')
+        self.store.perform(self.old_query(original), old['binding'], lambda p:
+                           dict(response=dict(observation=original), call_closed=True))
+        self.store.execute(revise)
+        self.assertEqual(self.store.get_run('example')['revision'], 3)
+
+    def test_released_old_attempt_cannot_free_an_execution_or_grant_new_budget(self):
+        gap, original, old = self.revised_query(released=True)
+        self.late_status(gap, original, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.store.execute(core.command('create', core.sample('separate')))
+        waiting = self.fixture.queue('prepare', 'separate')
+        with self.assertRaises(ControlError):
+            self.store.perform(waiting, old['binding'], core.ready)
+        self.store.perform(self.old_query(original), old['binding'], lambda p:
+                           dict(response=dict(observation=original), call_closed=True))
+        self.store.perform(waiting, old['binding'], core.ready)
+        with self.assertRaises(ControlError):
+            self.fixture.queue('prepare')
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 0)
+        self.assertEqual(self.store.get_revision('example', 1), old)
+
+    def test_old_maintenance_proof_keeps_only_independent_execution_available(self):
+        gap, original, old = self.revised_query(stop=True)
+        self.late_status(gap, original, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.store.execute(core.command('create', core.sample('separate')))
+        self.store.perform(self.fixture.queue('prepare', 'separate'), old['binding'], core.ready)
+        with self.assertRaises(ControlError):
+            self.fixture.queue('prepare')
+        self.assertEqual(self.store.get_revision('example', 1), old)
+
+    def test_recheck_old_execution_after_submit_preflight(self):
+        gap, original, old = self.revised_query()
+        self.fixture.prepare()
+        submit = self.fixture.queue('submit')
+        calls = []
+        def reveal(payload):
+            self.late_status(gap, original, exited=False)
+        with self.assertRaises(ControlError) as held:
+            self.store.perform(submit, old['binding'], lambda p:
+                               (calls.append(p) or dict(response={}, call_closed=True)), preflight=reveal)
+        self.assertEqual(held.exception.code, 'PENDING')
+        self.assertEqual(calls, [])
+        self.assertEqual(self.store.get_action(submit)['state'], 'QUEUED')
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 1)
+
+    def test_two_old_conflicts_are_resolved_independently(self):
+        gap, first, old = self.revised_query()
+        self.fixture.submit()
+        second = self.fixture.observation()
+        self.store.execute(core.command('observe', second))
+        later = self.fixture.queue('query')
+        self.store.perform(later, old['binding'], lambda p:
+                           dict(response={'transport_error': 'Delayed'}, call_closed=True))
+        self.store.execute(core.command('revise', dict(run_id='example', expected_revision=2, plan=old['plan'])))
+        self.late_status(later, second, outcome='CANCELLED')
+        self.late_status(gap, first, exited=False)
+        with self.assertRaises(ControlError):
+            self.fixture.queue('prepare')
+        def conflicts():
+            return [(c['revision'], c['reason']) for c in self.store.recover('example').get('historical_conflicts', [])]
+        self.assertEqual(conflicts(), [(1, 'EXIT_UNCONFIRMED'), (2, 'RESULT_CONFLICT')])
+        self.store.perform(self.old_query(first), old['binding'], lambda p:
+                           dict(response=dict(observation=first), call_closed=True))
+        self.assertEqual(conflicts(), [(2, 'RESULT_CONFLICT')])
+        with self.assertRaises(ControlError):
+            self.fixture.queue('prepare')
+        self.store.perform(self.old_query(second), old['binding'], lambda p:
+                           dict(response=dict(observation=second), call_closed=True))
+        self.assertEqual(conflicts(), [])
+        self.fixture.submit()
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 3)
+
+    def test_old_query_does_not_consume_or_cancel_the_new_attempt(self):
+        gap, original, old = self.revised_query()
+        self.fixture.submit()
+        self.store.execute(core.command('cancel', dict(run_id='example', reason='stop the current task')))
+        self.late_status(gap, original, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        before = self.store.get_run('example')
+        cancel = self.fixture.queue('cancel')
+        self.store.perform(cancel, old['binding'], lambda p: dict(response={'ack': True}, call_closed=True))
+        self.assertEqual(self.store.get_action(cancel)['payload']['operation_id'], before['attempt']['operation_id'])
+        self.assertIn('historical_conflicts', self.store.recover('example'))
+        q = self.old_query(original)
+        self.store.perform(q, old['binding'], lambda p: dict(response=dict(observation=original), call_closed=True))
+        after = self.store.get_run('example')
+        self.assertEqual(after['attempt'], before['attempt'])
+        self.assertEqual(after['cancel'], before['cancel'])
+        self.assertEqual(after['counters'], dict(before['counters'], cancellations=1, queries=2))
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.assertNotIn('historical_conflicts', self.store.recover('example'))
+
+    def test_old_query_shares_the_run_query_limit(self):
+        gap, original, old = self.revised_query()
+        self.late_status(gap, original, exited=False)
+        for _ in range(old['budget']['max_queries'] - 1):
+            self.store.perform(self.fixture.queue('query'), old['binding'], lambda p:
+                               dict(response={'remote_error': 'NOT_FOUND'}, call_closed=True))
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        q = self.old_query(original)
+        with self.assertRaises(ControlError) as limit:
+            self.store.perform(q, old['binding'], lambda p: self.fail('Over-budget query'))
+        self.assertEqual(limit.exception.code, 'LIMIT')
+        self.assertEqual(self.store.get_action(q)['state'], 'QUEUED')
+        self.assertEqual(self.store.get_revision('example', 1), old)
+
     def test_late_exit_cannot_replace_a_newer_exit_before_middle_reply(self):
         self.failed_submit()
         actions = [self.fixture.queue('query') for _ in range(3)]
