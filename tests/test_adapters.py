@@ -632,8 +632,8 @@ class AdapterTests(unittest.TestCase):
     def test_archive_response_loss_resumes_original_write(self):
         # Lose the completed archive response after its actual Ledger write.
         original=ArtifactAdapter._call
-        def lost(adapter,args,call_id):
-            result=original(adapter,args,call_id)
+        def lost(adapter,args,call_id,**kwargs):
+            result=original(adapter,args,call_id,**kwargs)
             if args[0]=='archive':raise OSError('Synthetic lost receipt')
             return result
         with patch.object(ArtifactAdapter,'_call',lost),self.assertRaises(OSError):self.sealed()
@@ -793,6 +793,50 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(read['files'], original['files'])
         self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
 
+    def test_resume_cannot_confirm_another_seal_of_the_same_operation(self):
+        first, archived = self.sealed()
+        # A second authentic export has the same request and workspace bytes.
+        # The public resume command receives only producer and operation ID.
+        self.snapshot = replace(self.snapshot, event_seq=9, quiescence=replace(self.snapshot.quiescence, event_seq=9),
+            broker_events=(dict(self.snapshot.broker_events[0], seq=9),))
+        seal = self.evidence_store.seal(first['operation_id'])
+        self.status['seal_refs'] = [{key:seal[key] for key in ('seal_id','seal_sha256')}]
+        second = self.adapter.download(self.perform('query'), self.root/'second')
+        self.assertNotEqual(first['seal'], second['seal'])
+        self.assertEqual(first['operation_id'], second['operation_id'])
+        self.assertEqual(archived['files']['evidence.seal']['sha256'], first['seal']['seal_sha256'])
+        state = self.store.get_run('example')
+        def reopen():
+            return ArtifactAdapter(self.store, self.artifacts.command, self.artifacts.archive_store, self.root/'second-adapter')
+        with self.assertRaises(ControlError) as rejected:
+            reopen().archive('example', second)
+        self.assertEqual(rejected.exception.code, 'ARCHIVE_ERROR')
+        attempt = reopen().root/state['attempt']['attempt_id']
+        original = retained(attempt/'archive.json')
+        for _ in range(2):
+            with self.assertRaises(ControlError) as mismatch:
+                reopen().resume('example')
+            self.assertEqual(mismatch.exception.code, 'IDENTITY_CONFLICT')
+            self.assertEqual(mismatch.exception.commit_state, 'unknown')
+            self.assertFalse((attempt/'receipt.json').exists())
+            self.assertEqual(retained(attempt/'archive.json'), original)
+            self.assertEqual(self.store.get_run('example'), state)
+        # Older P could publish the first seal's receipt after the second
+        # archive failed. An explicit retry must catch this before redelivery.
+        first_receipt = self.artifacts.root/state['attempt']['attempt_id']/'receipt.json'
+        publish(attempt/'receipt.json', retained(first_receipt))
+        adapter = reopen()
+        with patch.object(adapter.calls, 'run', wraps=adapter.calls.run) as run:
+            with self.assertRaises(ControlError) as mismatch:
+                adapter.archive('example', second)
+            run.assert_not_called()
+        self.assertEqual(mismatch.exception.code, 'IDENTITY_CONFLICT')
+        self.assertEqual(retained(attempt/'receipt.json'), retained(first_receipt))
+        self.assertEqual(self.artifacts.resume('example')['files'], archived['files'])
+        self.artifacts.read('example', artifact_id=archived['artifact_id'], version_id=archived['version_id'],
+                            output=self.root/'original-version')
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
     def test_confirmed_archive_receipt_cannot_change_on_resume(self):
         _, archived = self.sealed()
         attempt = self.store.get_run('example')['attempt']['attempt_id']
@@ -809,6 +853,134 @@ class AdapterTests(unittest.TestCase):
                 with self.assertRaises(ControlError):
                     self.artifacts.resume('example')
                 self.assertEqual(path.read_bytes(), original)
+
+    def test_first_receipt_must_match_the_download_before_publication(self):
+        evidence = self.unarchived_evidence()
+        original = self.artifacts._call
+        def mismatched(*args, **kwargs):
+            result = original(*args, **kwargs)
+            result['files']['evidence.seal']['sha256'] = '0'*64
+            return result
+        with patch.object(self.artifacts, '_call', side_effect=mismatched), self.assertRaises(ControlError) as error:
+            self.artifacts.archive('example', evidence)
+        self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        receipt = self.artifacts.root/attempt/'receipt.json'
+        self.assertFalse(receipt.exists())
+        # The complete original CLI response remains usable without redelivery.
+        with patch.object(self.artifacts.calls, 'run', side_effect=AssertionError('unexpected redelivery')):
+            archived = self.artifacts.archive('example', evidence)
+        self.assertEqual(archived['files']['evidence.seal']['sha256'], evidence['seal']['seal_sha256'])
+        self.assertEqual(response_json(retained(receipt))['files'], archived['files'])
+
+    def test_archive_input_and_receipt_disagreement_stops_before_resume_and_read(self):
+        evidence, archived = self.sealed()
+        state = self.store.get_run('example')
+        attempt = state['attempt']['attempt_id']
+        root = self.artifacts.root/attempt
+        request, receipt = root/'archive.json', root/'receipt.json'
+        original = response_json(retained(request))
+        other = response_json(retained(receipt))
+        other['files']['evidence.seal']['sha256'] = '0'*64
+        changes = [(receipt, other)]
+        for patch_input in (dict(seal=dict(evidence['seal'], seal_sha256='1'*64)),
+                            dict(seal=dict(evidence['seal'], seal_id='other-seal')),
+                            dict(status_sha256='2'*64), dict(directory=str(self.root/'other'))):
+            changes.append((request, dict(original, evidence=dict(evidence, **patch_input))))
+        for index, (path, changed) in enumerate(changes):
+            saved = retained(path)
+            path.write_bytes(model.canonical(changed))
+            try:
+                for route in ('resume', 'read'):
+                    with self.subTest(index=index, route=route), patch.object(self.artifacts.calls, 'run',
+                            wraps=self.artifacts.calls.run) as run:
+                        output = self.root/('conflict-'+str(index))
+                        with self.assertRaises(ControlError) as error:
+                            if route == 'resume':
+                                self.artifacts.resume('example')
+                            else:
+                                self.artifacts.read('example', artifact_id=archived['artifact_id'],
+                                    version_id=archived['version_id'], output=output)
+                        self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+                        run.assert_not_called()
+                        self.assertFalse(output.exists())
+            finally:
+                path.write_bytes(saved)
+        self.assertEqual(state, self.store.get_run('example'))
+        self.assertEqual(self.artifacts.resume('example')['files'], archived['files'])
+
+    def test_readback_must_preserve_json_types_before_recording_candidate(self):
+        _, archived = self.sealed()
+        ids = {k:archived[k] for k in ('artifact_id','version_id')}
+        original = self.artifacts._call
+        for change in ('boolean', 'size'):
+            def altered(*args, **kwargs):
+                result = original(*args, **kwargs)
+                if change == 'boolean':
+                    result['source']['workspace']['original_modified'] = 0
+                else:
+                    entry = result['files']['status.json']
+                    entry['size'] = float(entry['size'])
+                return result
+            output = self.root/('changed-'+change)
+            with self.subTest(change=change), patch.object(self.artifacts, '_call', side_effect=altered):
+                with self.assertRaises(ControlError) as error:
+                    self.artifacts.read('example', output=output, **ids)
+                self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+                self.assertTrue((output/'source.json').is_file())
+                self.assertNotIn('candidate', self.store.get_run('example')['attempt'])
+        self.artifacts.read('example', output=self.root/'unchanged', **ids)
+        self.assertEqual(self.store.get_run('example')['attempt']['candidate']['version_id'], ids['version_id'])
+
+    def test_readback_rechecks_retained_input_and_receipt_after_cli(self):
+        _, archived = self.sealed()
+        ids = {k:archived[k] for k in ('artifact_id','version_id')}
+        state = self.store.get_run('example')
+        root = self.artifacts.root/state['attempt']['attempt_id']
+        original = self.artifacts._call
+        for name in ('archive.json', 'receipt.json'):
+            path = root/name
+            saved = retained(path)
+            output = self.root/('read-during-change-'+name)
+            def drift(*args, **kwargs):
+                result = original(*args, **kwargs)
+                changed = response_json(saved)
+                if name == 'archive.json':
+                    changed['evidence']['status_sha256'] = '0'*64
+                else:
+                    changed['version_id'] = 'other-version'
+                path.write_bytes(model.canonical(changed))
+                return result
+            try:
+                with self.subTest(name=name), patch.object(self.artifacts, '_call', side_effect=drift):
+                    with self.assertRaises(ControlError) as error:
+                        self.artifacts.read('example', output=output, **ids)
+                    self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+                    self.assertTrue((output/'source.json').is_file())
+                    self.assertEqual(self.store.get_run('example'), state)
+            finally:
+                path.write_bytes(saved)
+        self.artifacts.read('example', output=self.root/'corrected-read', **ids)
+
+    def test_legacy_null_binding_and_retained_archive_call_identity(self):
+        evidence, archived = self.sealed()
+        state = self.store.get_run('example')
+        call = self.artifacts.calls.root/('archive-'+state['attempt']['attempt_id'])
+        intent = response_json(retained(call/'intent.json'))
+        result = response_json(retained(call/'result.json'))
+        # Historical records include the full command but no request digest.
+        (call/'intent.json').write_bytes(model.canonical(dict(intent, binding=None)))
+        self.assertEqual(self.artifacts.archive('example', evidence), archived)
+        self.assertEqual(self.artifacts.resume('example')['files'], archived['files'])
+        for field, value in (('call_id', 'different-call'), ('exit_code', False), ('call_closed', 1)):
+            with self.subTest(field=field):
+                (call/'result.json').write_bytes(model.canonical(dict(result, **{field:value})))
+                with self.assertRaises(ControlError):
+                    self.artifacts.archive('example', evidence)
+        (call/'result.json').write_bytes(model.canonical(result))
+        self.assertEqual(self.artifacts.archive('example', evidence), archived)
+        self.assertEqual(self.store.get_run('example'), state)
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
 
     def test_readback_receipt_cannot_replace_trusted_task_or_seal(self):
         evidence, archived = self.sealed()

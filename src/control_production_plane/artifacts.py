@@ -15,7 +15,7 @@ from .local_hand import successful_job_seal
 ARCHIVE_FILES = {"evidence.zip", "evidence.manifest", "evidence.seal", "status.json", "source.json"}
 
 
-def _receipt_binding(state, value):
+def _receipt_binding(state, value, evidence):
     """A public archive receipt pins the retained snapshot, including its bytes."""
     m.fields(value, "artifact_id version_id producer operation_id files")
     m.require(value['operation_id'] == state['attempt']['operation_id']
@@ -28,6 +28,10 @@ def _receipt_binding(state, value):
         m.fields(metadata, "size sha256")
         m.natural(metadata['size'], low=1, high=16*1024*1024 if name.endswith('.zip') else 4*1024*1024)
         m.sha(metadata['sha256'])
+    # Resume looks up producer/operation alone. An earlier status snapshot is
+    # legitimate, but its immutable seal bytes must match the selected seal.
+    m.require(value['files']['evidence.seal']['sha256'] == evidence['seal']['seal_sha256'],
+              "Archive receipt belongs to another seal", "IDENTITY_CONFLICT")
     return value
 
 
@@ -99,13 +103,15 @@ def verify_readback(state, reply, directory, trusted, receipt=None):
     files = {}
     for name in expected:
         raw = retained(root/name, 16*1024*1024 if name.endswith('.zip') else 4*1024*1024)
-        m.require(reply["files"][name] == dict(size=len(raw), sha256=sha(raw)),
+        metadata = reply["files"][name]
+        m.require(type(metadata) is dict and type(metadata.get("size")) is int
+                  and metadata == dict(size=len(raw), sha256=sha(raw)),
                   "Read-back bytes changed", "IDENTITY_CONFLICT")
         files[name] = raw
     source, status = response_json(files["source.json"]), response_json(files["status.json"])
     status_digest = trusted['status_sha256']
     if receipt is not None:
-        receipt = _receipt_binding(state, receipt)
+        receipt = _receipt_binding(state, receipt, trusted)
         m.require(all(reply.get(k) == receipt[k] for k in ('artifact_id', 'version_id', 'files')),
                   "Read-back differs from the confirmed archive receipt", "IDENTITY_CONFLICT")
         # The public archive may reuse an earlier observation of this task.
@@ -116,7 +122,8 @@ def verify_readback(state, reply, directory, trusted, receipt=None):
               and all(source.get(k) == trusted["seal"][k] for k in ("seal_id", "seal_sha256")),
               "Read-back differs from the originally authenticated status and seal", "IDENTITY_CONFLICT")
     attempt, plan = state["attempt"], state["plan"]
-    m.require(source == reply.get("source") and source.get("schema_version") == "lh-artifact-source-v1"
+    # Python equality silently equates JSON false/true with numeric 0/1.
+    m.require(m.canonical(source) == m.canonical(reply.get("source")) and source.get("schema_version") == "lh-artifact-source-v1"
               and "reconcile_id" not in source and source.get("outcome") == "SUCCEEDED"
               and source.get("producer") == state["binding"]["producer"]
               and source.get("operation_id") == attempt["operation_id"]
@@ -140,7 +147,7 @@ def verify_readback(state, reply, directory, trusted, receipt=None):
         workspace = response_json(read("workspace-result.json"))
         before, after = read("workspace-before.txt"), read("workspace-after.txt")
         patch, final_patch = read("workspace.patch"), read("workspace-final.patch")
-    m.require(workspace == source.get("workspace") and all(workspace.get(k) == v for k,v in dict(
+    m.require(m.canonical(workspace) == m.canonical(source.get("workspace")) and all(workspace.get(k) == v for k,v in dict(
         schema_version="lh-workspace-edit-v1", source_ref=plan["source_ref"], source_commit=plan["source_commit"],
         relative_path=plan["relative_path"], validation_ref=plan["validation_ref"], scope="TASK_OWNED_COPY",
         before_sha256=plan["expected_sha256"], after_sha256=sha(plan["content"].encode())).items()),
@@ -188,7 +195,14 @@ class ArtifactAdapter:
             publish(self.root/'adapter.json', config)
         self.calls = CliCalls(self.root/'calls', timeout=60)
 
-    def _call(self, args, call_id):
+    @staticmethod
+    def _check_intent(intent, call_id, argv, binding):
+        # Legacy archive invocations recorded a null binding and the exact argv.
+        m.require(intent.get('call_id') == call_id and intent.get('argv') == argv
+                  and 'binding' in intent and intent['binding'] in (None, binding),
+                  "Original archive call differs", "IDENTITY_CONFLICT")
+
+    def _call(self, args, call_id, *, binding=None):
         directory = self.calls.root / call_id
         argv = self.command + args
         base_id = call_id
@@ -196,7 +210,7 @@ class ArtifactAdapter:
             if not directory.exists():
                 break
             original = response_json(retained(directory/'intent.json'))
-            m.require(original['argv'] == argv, "Original archive call differs", "CONFLICT")
+            self._check_intent(original, call_id, argv, binding)
             if not (directory/'not-started.json').exists():
                 # Only an explicit subsequent archive invocation can continue a
                 # completed ERROR. The public archive API reconciles the same
@@ -205,7 +219,8 @@ class ArtifactAdapter:
                 if args[0] != 'archive' or not (directory/'result.json').exists():
                     break
                 previous = response_json(retained(directory/'result.json'))
-                if not previous['call_closed'] or previous['reason'] is not None:
+                if (previous.get('call_id') != call_id or previous['call_closed'] is not True
+                        or previous['reason'] is not None or type(previous['exit_code']) is not int):
                     break
                 value = response_json(self.calls.read(call_id))
                 if previous['exit_code'] != 1 or value.get('status') != 'ERROR':
@@ -215,25 +230,27 @@ class ArtifactAdapter:
             directory = self.calls.root/call_id
         if directory.exists():
             intent = response_json(retained(directory/'intent.json'))
-            m.require(intent["argv"] == argv, "Original archive call differs", "CONFLICT")
+            self._check_intent(intent, call_id, argv, binding)
             m.require((directory/'result.json').exists(), "Original archive call has no exit/EOF proof", "PENDING")
             result = response_json(retained(directory/'result.json'))
         else:
-            result = self.calls.run(argv, call_id=call_id)
-        m.require(result["call_closed"] and result["reason"] is None, "Archive CLI outcome remains unresolved", "CALL_UNKNOWN")
+            result = self.calls.run(argv, call_id=call_id, binding=binding)
+        m.require(result.get("call_id") == call_id, "Archive CLI result belongs to another call", "IDENTITY_CONFLICT")
+        m.require(result["call_closed"] is True and result["reason"] is None, "Archive CLI outcome remains unresolved", "CALL_UNKNOWN")
         value = response_json(self.calls.read(call_id))
-        m.require(result["exit_code"] == 0 and value.get("status") != "ERROR",
+        m.require(type(result["exit_code"]) is int and result["exit_code"] == 0 and value.get("status") != "ERROR",
                   "Archive CLI failed; retain the original store and reconcile", "ARCHIVE_ERROR")
         return value
 
-    def _receipt(self, state, result):
+    def _receipt(self, state, result, request):
+        m.require(self._archive_input(state) == request, "Archive input changed during call", "IDENTITY_CONFLICT")
         m.require(result.get("status") == "ARCHIVED"
                   and result.get("operation_id") == state["attempt"]["operation_id"]
                   and result.get("producer") == state["binding"]["producer"]
                   and result.get("content_verified") is True,
                   "Archive receipt identity or verification differs", "IDENTITY_CONFLICT")
         binding = _receipt_binding(state, {key:result.get(key) for key in (
-            'artifact_id', 'version_id', 'producer', 'operation_id', 'files')})
+            'artifact_id', 'version_id', 'producer', 'operation_id', 'files')}, request["evidence"])
         path = self.root/state['attempt']['attempt_id']/'receipt.json'
         raw = m.canonical(binding)
         if path.exists():
@@ -241,6 +258,20 @@ class ArtifactAdapter:
         else:
             publish(path, raw)
         return result
+
+    def _archive_args(self, request):
+        evidence = request["evidence"]
+        return ["archive", "--store", self.archive_store, "--producer", request["producer"],
+                "--status", str(Path(evidence["directory"])/'status.json'),
+                "--status-sha256", evidence["status_sha256"], "--evidence-dir", evidence["directory"]]
+
+    def _saved_receipt(self, state, evidence):
+        path = self.root/state['attempt']['attempt_id']/'receipt.json'
+        try:
+            raw = retained(path)
+        except FileNotFoundError:
+            return None  # Legacy absence only; unreadable or malformed receipts must fail.
+        return _receipt_binding(state, response_json(raw), evidence)
 
     def _archive_input(self, state):
         """Check the retained intent in every archive recovery/consumption path."""
@@ -253,6 +284,12 @@ class ArtifactAdapter:
                   and original['archive_id'] == state['binding']['archive_id']
                   and evidence['operation_id'] == attempt['operation_id'],
                   "Original archive binding differs", "IDENTITY_CONFLICT")
+        call_id = "archive-" + attempt["attempt_id"]
+        directory = self.calls.root/call_id
+        if directory.exists():
+            intent = response_json(retained(directory/'intent.json'))
+            self._check_intent(intent, call_id, self.command + self._archive_args(original),
+                               dict(archive_sha256=m.digest(original)))
         return dict(original, evidence=evidence)
 
     @serial
@@ -269,25 +306,27 @@ class ArtifactAdapter:
                        archive_id=state["binding"]["archive_id"], evidence=evidence)
         if (root/'archive.json').exists():
             m.require(self._archive_input(state) == request, "Retained archive input differs", "CONFLICT")
+            # A prior completed ERROR can otherwise trigger a fresh CLI call
+            # even when a later resume has retained a conflicting receipt.
+            self._saved_receipt(state, evidence)
         else:
             _check_initial_status(state, evidence)
             publish(root/'archive.json', m.canonical(request))
         call_id = "archive-" + attempt["attempt_id"]
-        args = ["archive", "--store", self.archive_store, "--producer", state["binding"]["producer"],
-                "--status", str(Path(evidence["directory"])/'status.json'),
-                "--status-sha256", evidence["status_sha256"], "--evidence-dir", evidence["directory"]]
-        return self._receipt(state, self._call(args, call_id))
+        result = self._call(self._archive_args(request), call_id, binding=dict(archive_sha256=m.digest(request)))
+        return self._receipt(state, result, request)
 
     @serial
     def resume(self, run_id):
         state = self.store.get_run(run_id)
         attempt = state["attempt"]
-        self._archive_input(state)
+        request = self._archive_input(state)
+        self._saved_receipt(state, request["evidence"])
         m.require(self.calls.stopped("archive-" + attempt['attempt_id']),
                   "Original archive CLI has no stop proof", "PENDING")
         result = self._call(["resume", "--store", self.archive_store, "--producer", state["binding"]["producer"],
                             "--operation-id", attempt["operation_id"]], "resume-" + str(uuid.uuid4()))
-        return self._receipt(state, result)
+        return self._receipt(state, result, request)
 
     @serial
     def read(self, run_id, *, artifact_id, version_id, output):
@@ -296,13 +335,8 @@ class ArtifactAdapter:
         output = Path(output).absolute()
         m.require(not output.exists(), "Read-back output must be new; retain earlier outputs", "ALREADY_EXISTS")
         original = self._archive_input(state)
-        receipt_path = self.root/state['attempt']['attempt_id']/'receipt.json'
-        try:
-            raw_receipt = retained(receipt_path)
-        except FileNotFoundError:
-            receipt = None  # Legacy absence only; invalid files must not bypass the binding.
-        else:
-            receipt = _receipt_binding(state, response_json(raw_receipt))
+        receipt = self._saved_receipt(state, original["evidence"])
+        if receipt is not None:
             m.require(receipt['artifact_id'] == artifact_id and receipt['version_id'] == version_id,
                       "Requested version differs from the confirmed archive receipt", "IDENTITY_CONFLICT")
         call_id = "read-" + str(uuid.uuid4())
@@ -311,6 +345,8 @@ class ArtifactAdapter:
         m.require(result.get("artifact_id") == artifact_id and result.get("version_id") == version_id,
                   "Read-back version differs", "IDENTITY_CONFLICT")
         checked = verify_readback(state, result, output, original["evidence"], receipt)
+        m.require(self._archive_input(state) == original and self._saved_receipt(state, original["evidence"]) == receipt,
+                  "Archive input or receipt changed during read-back", "IDENTITY_CONFLICT")
         body = dict(run_id=run_id, attempt_id=state["attempt"]["attempt_id"], artifact_id=artifact_id,
                     version_id=version_id, source=checked["source"], readback_ref="cli:" + call_id,
                     receipt_sha256=m.digest(checked))
