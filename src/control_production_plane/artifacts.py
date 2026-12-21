@@ -1,4 +1,5 @@
 """Archive and consume exact workspace versions via the installed public CLI."""
+from dataclasses import dataclass
 from functools import wraps
 import io
 import json
@@ -33,6 +34,22 @@ def _receipt_binding(state, value, evidence):
     m.require(value['files']['evidence.seal']['sha256'] == evidence['seal']['seal_sha256'],
               "Archive receipt belongs to another seal", "IDENTITY_CONFLICT")
     return value
+
+
+def _confirmation(state, result, evidence):
+    m.require(result.get("status") == "ARCHIVED" and result.get("content_verified") is True
+              and type(result.get("reused")) is bool and type(result.get("recorded_at")) is str
+              and result["recorded_at"].strip(), "Unconfirmed archive response", "IDENTITY_CONFLICT")
+    return _receipt_binding(state, {key: result.get(key) for key in (
+        'artifact_id', 'version_id', 'producer', 'operation_id', 'files')}, evidence)
+
+
+@dataclass(frozen=True)
+class _ArchiveRecords:
+    request: dict
+    calls: tuple
+    writer: dict | None
+    receipt: dict | None
 
 
 def _evidence_description(value):
@@ -206,33 +223,53 @@ class ArtifactAdapter:
         return {p.name for p in self.calls.root.iterdir()
                 if p.name == base_id or p.name.startswith(base_id + '-retry-')}
 
-    def _call(self, args, call_id, *, binding=None, before_start=None):
-        directory = self.calls.root / call_id
+    def _response(self, call_id, result):
+        self.calls.read(call_id, "stderr", result)
+        return response_json(self.calls.read(call_id, "stdout", result))
+
+    def _retryable(self, call_id):
+        if self.calls.proved_not_started(call_id):
+            return True
+        if not (self.calls.root/call_id/'result.json').exists():
+            return False
+        result = self.calls.result(call_id)
+        if not result['call_closed'] or result['reason'] is not None or result['exit_code'] != 1:
+            return False
+        # The status label alone is not a complete error response. The public
+        # CLI can also report an error after committing the original version.
+        value = self._response(call_id, result)
+        return (value.get('status') == 'ERROR'
+                and set(value) <= {'status', 'code', 'commit_state', 'message', 'stage', 'publication_state'}
+                and type(value.get('code')) is str and bool(value['code'].strip())
+                and value.get('commit_state') in ('committed', 'not_committed', 'unknown', 'not_applicable')
+                and ('message' not in value or type(value['message']) is str)
+                and ('stage' not in value or value['stage'] is None or type(value['stage']) is str)
+                and ('publication_state' not in value or type(value['publication_state']) is str))
+
+    def _archive_history(self, request):
+        base = 'archive-' + request['attempt_id']
+        entries = self._archive_calls(base)
+        m.require(len(entries) <= 101, "Archive continuation budget exhausted", "LIMIT")
+        calls = tuple(base if i == 0 else base + '-retry-' + str(i) for i in range(len(entries)))
+        m.require(set(calls) == entries, "Archive call history is incomplete", "IDENTITY_CONFLICT")
+        argv = self.command + self._archive_args(request)
+        binding = dict(archive_sha256=m.digest(request))
+        for call_id in calls:
+            directory = private_directory(self.calls.root/call_id, create=False)
+            self._check_intent(response_json(retained(directory/'intent.json')), call_id, argv, binding)
+            if call_id != calls[-1]:
+                m.require(self._retryable(call_id), "Archive retry lacks a confirmed predecessor", "IDENTITY_CONFLICT")
+        return calls
+
+    def _call(self, args, call_id, *, binding=None, before_start=None, history=()):
         argv = self.command + args
-        base_id = call_id
-        previous_calls = set()
-        for retry in range(101):
-            if not directory.exists():
-                break
-            original = response_json(retained(directory/'intent.json'))
-            self._check_intent(original, call_id, argv, binding)
-            if not self.calls.proved_not_started(call_id):
-                # Only an explicit subsequent archive invocation can continue a
-                # completed ERROR. The public archive API reconciles the same
-                # producer/operation and refuses conflicting or lost identities.
-                # Unknown output/lifetime still requires resume, not redelivery.
-                if args[0] != 'archive' or not (directory/'result.json').exists():
-                    break
-                previous = self.calls.result(call_id)
-                if not previous['call_closed'] or previous['reason'] is not None:
-                    break
-                value = response_json(self.calls.read(call_id, "stdout", previous))
-                if previous['exit_code'] != 1 or value.get('status') != 'ERROR':
-                    break
-            m.require(retry < 100, "Archive continuation budget exhausted", "LIMIT")
-            previous_calls.add(call_id)
-            call_id = base_id + '-retry-' + str(retry + 1)
-            directory = self.calls.root/call_id
+        if history:
+            if self._retryable(history[-1]):
+                m.require(len(history) <= 100, "Archive continuation budget exhausted", "LIMIT")
+                call_id += '-retry-' + str(len(history))
+            else:
+                call_id = history[-1]
+        directory = self.calls.root / call_id
         if directory.exists():
             intent = response_json(retained(directory/'intent.json'))
             self._check_intent(intent, call_id, argv, binding)
@@ -240,31 +277,37 @@ class ArtifactAdapter:
             result = self.calls.result(call_id)
         else:
             if args[0] == 'archive':
-                # Never fill a hole in the call chain. A later retry could
-                # already have written the archive, even without a receipt.
-                m.require(self._archive_calls(base_id) == previous_calls,
-                          "Archive call history is incomplete", "IDENTITY_CONFLICT")
                 before_start()
             result = self.calls.run(argv, call_id=call_id, binding=binding)
         m.require(result.get("call_id") == call_id, "Archive CLI result belongs to another call", "IDENTITY_CONFLICT")
         m.require(result["call_closed"] is True and result["reason"] is None, "Archive CLI outcome remains unresolved", "CALL_UNKNOWN")
-        value = response_json(self.calls.read(call_id, "stdout", result))
+        value = self._response(call_id, result)
         m.require(type(result["exit_code"]) is int and result["exit_code"] == 0 and value.get("status") != "ERROR",
                   "Archive CLI failed; retain the original store and reconcile", "ARCHIVE_ERROR")
         return value
 
-    def _receipt(self, state, result, request):
-        m.require(self._archive_input(state) == request, "Archive input changed during call", "IDENTITY_CONFLICT")
-        m.require(result.get("status") == "ARCHIVED"
-                  and result.get("operation_id") == state["attempt"]["operation_id"]
-                  and result.get("producer") == state["binding"]["producer"]
-                  and result.get("content_verified") is True,
-                  "Archive receipt identity or verification differs", "IDENTITY_CONFLICT")
-        binding = _receipt_binding(state, {key:result.get(key) for key in (
-            'artifact_id', 'version_id', 'producer', 'operation_id', 'files')}, request["evidence"])
+    def _receipt(self, state, result, before, *, resume=False):
+        current = self._archive_input(state)
+        m.require(current.request == before.request and current.receipt == before.receipt,
+                  "Archive records changed during call", "IDENTITY_CONFLICT")
+        if resume or before.writer is not None:
+            m.require(current == before, "Archive history changed during recovery", "IDENTITY_CONFLICT")
+        binding = _confirmation(state, result, current.request['evidence'])
+        if not resume:
+            # A successful writer must have exactly one complete retained
+            # response. Replaying it does not append another invocation.
+            expected = len(before.calls) + (1 if before.writer is None else 0)
+            m.require(len(current.calls) == expected and current.writer is not None
+                      and m.canonical(current.writer) == m.canonical(result),
+                      "Writer response differs from retained call", "IDENTITY_CONFLICT")
+        elif current.writer is not None:
+            # A public resume can report a different reused flag, but never
+            # another version, timestamp or file set for this writer.
+            m.require(all(result.get(k) == current.writer.get(k) for k in (*binding, 'recorded_at')),
+                      "Archive response differs from the completed writer", "IDENTITY_CONFLICT")
         path = self.root/state['attempt']['attempt_id']/'receipt.json'
         raw = m.canonical(binding)
-        if path.exists():
+        if current.receipt is not None:
             m.require(retained(path) == raw, "Confirmed archive receipt changed", "IDENTITY_CONFLICT")
         else:
             publish(path, raw)
@@ -338,13 +381,17 @@ class ArtifactAdapter:
                   and original['archive_id'] == state['binding']['archive_id']
                   and evidence['operation_id'] == attempt['operation_id'],
                   "Original archive binding differs", "IDENTITY_CONFLICT")
-        call_id = "archive-" + attempt["attempt_id"]
-        directory = self.calls.root/call_id
-        if directory.exists():
-            intent = response_json(retained(directory/'intent.json'))
-            self._check_intent(intent, call_id, self.command + self._archive_args(original),
-                               dict(archive_sha256=m.digest(original)))
-        return dict(original, evidence=evidence)
+        calls = self._archive_history(original)
+        receipt = self._saved_receipt(state, evidence)
+        writer = None
+        if calls and (self.calls.root/calls[-1]/'result.json').exists():
+            result = self.calls.result(calls[-1])
+            if result['call_closed'] and result['reason'] is None and result['exit_code'] == 0:
+                writer = self._response(calls[-1], result)
+                confirmed = _confirmation(state, writer, evidence)
+                m.require(receipt is None or receipt == confirmed,
+                          "Receipt differs from the completed writer", "IDENTITY_CONFLICT")
+        return _ArchiveRecords(original, calls, writer, receipt)
 
     @serial
     def archive(self, run_id, evidence):
@@ -361,40 +408,42 @@ class ArtifactAdapter:
         call_id = "archive-" + attempt["attempt_id"]
         records = {entry.name for entry in root.iterdir()}
         if 'archive.json' in records:
-            m.require(self._archive_input(state) == request, "Retained archive input differs", "CONFLICT")
-            # A prior completed ERROR can otherwise trigger a fresh CLI call
-            # even when a later resume has retained a conflicting receipt.
-            self._saved_receipt(state, evidence)
+            before = self._archive_input(state)
+            m.require(before.request == request, "Retained archive input differs", "CONFLICT")
         else:
             m.require('receipt.json' not in records and not self._archive_calls(call_id),
                       "Original archive input missing for retained history", "IDENTITY_CONFLICT")
             _check_initial_status(state, evidence)
             self._check_download(state, evidence)
             publish(root/'archive.json', m.canonical(request))
+            before = _ArchiveRecords(request, (), None, None)
 
         # Recheck only when starting a writer, including after interruption.
         # Replaying completed bytes and public resume need no download files.
         def before_start():
-            m.require(self._archive_input(state) == request, "Archive input changed before launch", "IDENTITY_CONFLICT")
-            m.require(self._saved_receipt(state, evidence) is None,
+            m.require(before.receipt is None and before.writer is None,
                       "Archive receipt already confirmed; use the retained version", "CONFLICT")
             self._check_download(state, evidence)
+            m.require(self._archive_input(state) == before, "Archive records changed before launch", "IDENTITY_CONFLICT")
+            # A completed error and an unknown outcome both lack a writer
+            # receipt. Recheck the actual proof after validating the download.
+            if before.calls:
+                m.require(self._retryable(before.calls[-1]), "Retry proof changed before launch", "IDENTITY_CONFLICT")
 
         result = self._call(self._archive_args(request), call_id, binding=dict(archive_sha256=m.digest(request)),
-                            before_start=before_start)
-        return self._receipt(state, result, request)
+                            before_start=before_start, history=before.calls)
+        return self._receipt(state, result, before)
 
     @serial
     def resume(self, run_id):
         state = self.store.get_run(run_id)
         attempt = state["attempt"]
-        request = self._archive_input(state)
-        self._saved_receipt(state, request["evidence"])
-        m.require(self.calls.stopped("archive-" + attempt['attempt_id']),
+        before = self._archive_input(state)
+        m.require(before.calls and self.calls.stopped(before.calls[-1]),
                   "Original archive CLI has no stop proof", "PENDING")
         result = self._call(["resume", "--store", self.archive_store, "--producer", state["binding"]["producer"],
                             "--operation-id", attempt["operation_id"]], "resume-" + str(uuid.uuid4()))
-        return self._receipt(state, result, request)
+        return self._receipt(state, result, before, resume=True)
 
     @serial
     def read(self, run_id, *, artifact_id, version_id, output):
@@ -403,7 +452,7 @@ class ArtifactAdapter:
         output = Path(output).absolute()
         m.require(not output.exists(), "Read-back output must be new; retain earlier outputs", "ALREADY_EXISTS")
         original = self._archive_input(state)
-        receipt = self._saved_receipt(state, original["evidence"])
+        receipt = original.receipt or original.writer
         if receipt is not None:
             m.require(receipt['artifact_id'] == artifact_id and receipt['version_id'] == version_id,
                       "Requested version differs from the confirmed archive receipt", "IDENTITY_CONFLICT")
@@ -412,8 +461,11 @@ class ArtifactAdapter:
                             "--version-id", version_id, "--output", str(output)], call_id)
         m.require(result.get("artifact_id") == artifact_id and result.get("version_id") == version_id,
                   "Read-back version differs", "IDENTITY_CONFLICT")
-        checked = verify_readback(state, result, output, original["evidence"], receipt)
-        m.require(self._archive_input(state) == original and self._saved_receipt(state, original["evidence"]) == receipt,
+        checked = verify_readback(state, result, output, original.request["evidence"], original.receipt)
+        if original.writer is not None:
+            m.require(result['files'] == original.writer['files'],
+                      "Read-back differs from the completed writer", "IDENTITY_CONFLICT")
+        m.require(self._archive_input(state) == original,
                   "Archive input or receipt changed during read-back", "IDENTITY_CONFLICT")
         body = dict(run_id=run_id, attempt_id=state["attempt"]["attempt_id"], artifact_id=artifact_id,
                     version_id=version_id, source=checked["source"], readback_ref="cli:" + call_id,

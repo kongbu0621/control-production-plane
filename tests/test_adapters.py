@@ -2082,6 +2082,249 @@ raise SystemExit(code)
 '''.replace('TIMEOUT', repr(timeout)))
         self.archive_command = [sys.executable, '-I', '-B', str(wrapper)]
 
+    def failed_archive_delivery(self):
+        self.archive_exit_wrapper()
+        evidence = self.unarchived_evidence()
+        with self.assertRaises(ControlError) as failed:
+            self.artifacts.archive('example', evidence)
+        self.assertEqual(failed.exception.code, 'ARCHIVE_ERROR')
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        call = self.artifacts.calls.root/('archive-' + attempt)
+        return evidence, call
+
+    def test_incomplete_error_cannot_authorize_another_archive_cli(self):
+        evidence, call = self.failed_archive_delivery()
+        output = retained(call/'stdout')
+        result = retained(call/'result.json')
+        error = response_json(output)
+        cases = [dict(status='ERROR'), dict(error, code=None), dict(error, code=' '),
+                 dict(error, commit_state=False), dict(error, commit_state='unexpected'),
+                 dict(error, message=1), dict(error, content_verified=True),
+                 dict(error, version_id='another-version')]
+        for value in cases:
+            raw = model.canonical(value)
+            changed = response_json(result)
+            changed['files']['stdout'] = dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            (call/'stdout').write_bytes(raw)
+            (call/'result.json').write_bytes(model.canonical(changed))
+            with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+                with self.assertRaises(ControlError):
+                    self.artifacts.archive('example', evidence)
+                run.assert_not_called()
+        # Public recovery still verifies the actual committed version.
+        resumed = self.artifacts.resume('example')
+        self.assertEqual(resumed['version_id'], response_json((self.root/'committed-receipt.json').read_bytes())['version_id'])
+
+    def test_changed_stderr_invalidates_error_redelivery_proof(self):
+        evidence, call = self.failed_archive_delivery()
+        path = call/'stderr'
+        original = retained(path)
+        path.write_bytes(original + b'unexpected')
+        with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            with self.assertRaises(ControlError) as error:
+                self.artifacts.archive('example', evidence)
+            self.assertEqual(error.exception.code, 'STORE_INVALID')
+            run.assert_not_called()
+        path.write_bytes(original)
+        self.assertTrue(self.artifacts.archive('example', evidence)['reused'])
+
+    def test_retry_intent_checked_before_resume_and_read(self):
+        evidence, call = self.failed_archive_delivery()
+        result = self.artifacts.archive('example', evidence)
+        retry = call.with_name(call.name + '-retry-1')
+        intent = retry/'intent.json'
+        original = retained(intent)
+        body = response_json(original)
+        ids = {k:result[k] for k in ('artifact_id', 'version_id')}
+        for bad in (dict(body, call_id=call.name), dict(body, argv=body['argv'][:-1]),
+                    dict(body, binding=dict(archive_sha256='0'*64))):
+            intent.write_bytes(model.canonical(bad))
+            with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+                with self.assertRaises(ControlError) as error:
+                    self.artifacts.resume('example')
+                self.assertEqual(error.exception.code, 'IDENTITY_CONFLICT')
+                with self.assertRaises(ControlError):
+                    self.artifacts.read('example', output=self.root/'held-read', **ids)
+                run.assert_not_called()
+            self.assertFalse((self.root/'held-read').exists())
+            self.assertNotIn('candidate', self.store.get_run('example')['attempt'])
+        intent.write_bytes(original)
+        self.assertEqual(self.artifacts.resume('example')['version_id'], ids['version_id'])
+        self.artifacts.read('example', output=self.root/'checked-read', **ids)
+
+    def test_unproven_predecessor_cannot_authorize_a_retained_retry(self):
+        evidence, call = self.failed_archive_delivery()
+        result = self.artifacts.archive('example', evidence)
+        path = call/'result.json'
+        original = retained(path)
+        for fields in (dict(exit_code=0), dict(reason='TIMEOUT'), dict(exit_code=2)):
+            path.write_bytes(model.canonical(dict(response_json(original), **fields)))
+            with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+                with self.assertRaises(ControlError):
+                    self.artifacts.resume('example')
+                with self.assertRaises(ControlError):
+                    self.artifacts.read('example', artifact_id=result['artifact_id'], version_id=result['version_id'],
+                                        output=self.root/'wrong-history')
+                run.assert_not_called()
+        path.write_bytes(original)
+        self.assertEqual(self.artifacts.archive('example', evidence), result)
+
+    def test_retry_record_change_during_read_prevents_candidate(self):
+        evidence, call = self.failed_archive_delivery()
+        result = self.artifacts.archive('example', evidence)
+        intent = call.with_name(call.name + '-retry-1')/'intent.json'
+        original = retained(intent)
+        invoke = self.artifacts._call
+        def change(*args, **kwargs):
+            reply = invoke(*args, **kwargs)
+            intent.write_bytes(model.canonical(dict(response_json(original), call_id=call.name)))
+            return reply
+        ids = {k:result[k] for k in ('artifact_id', 'version_id')}
+        with patch.object(self.artifacts, '_call', side_effect=change), self.assertRaises(ControlError):
+            self.artifacts.read('example', output=self.root/'read-during-change', **ids)
+        self.assertTrue((self.root/'read-during-change'/'source.json').is_file())
+        self.assertNotIn('candidate', self.store.get_run('example')['attempt'])
+        intent.write_bytes(original)
+        self.artifacts.read('example', output=self.root/'read-after-repair', **ids)
+
+    def test_lost_receipt_must_agree_with_completed_writer_on_resume(self):
+        _, result = self.sealed()
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        path = self.artifacts.root/attempt/'receipt.json'
+        saved = retained(path)
+        path.rename(self.root/'held-receipt')
+        files = copy.deepcopy(result['files'])
+        files['status.json']['sha256'] = '0'*64
+        for altered in (dict(result, version_id=str(uuid.uuid4())), dict(result, artifact_id=str(uuid.uuid4())),
+                        dict(result, files=files), dict(result, recorded_at='2000-01-01T00:00:00Z')):
+            with patch.object(self.artifacts, '_call', return_value=altered), self.assertRaises(ControlError):
+                self.artifacts.resume('example')
+            self.assertFalse(path.exists())
+        self.assertTrue(self.artifacts.resume('example')['reused'])
+        self.assertEqual(retained(path), saved)
+
+    def test_receipt_loss_during_resume_cannot_replace_confirmation(self):
+        self.failed_archive_delivery()
+        first = self.artifacts.resume('example')
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        path = self.artifacts.root/attempt/'receipt.json'
+        saved = self.root/'held-receipt'
+        invoke = self.artifacts._call
+        def change(*args, **kwargs):
+            result = invoke(*args, **kwargs)
+            path.rename(saved)
+            return dict(result, version_id=str(uuid.uuid4()))
+        with patch.object(self.artifacts, '_call', side_effect=change), self.assertRaises(ControlError):
+            self.artifacts.resume('example')
+        self.assertFalse(path.exists())
+        saved.rename(path)
+        self.assertEqual(self.artifacts.resume('example')['version_id'], first['version_id'])
+
+    def test_writer_result_loss_before_confirmation_keeps_receipt_absent(self):
+        evidence = self.unarchived_evidence()
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        receipt = self.artifacts.root/attempt/'receipt.json'
+        path = self.artifacts.calls.root/('archive-' + attempt)/'result.json'
+        saved = self.root/'held-result'
+        invoke = self.artifacts._call
+        def lose(*args, **kwargs):
+            result = invoke(*args, **kwargs)
+            path.rename(saved)
+            return result
+        with patch.object(self.artifacts, '_call', side_effect=lose), self.assertRaises(ControlError):
+            self.artifacts.archive('example', evidence)
+        self.assertFalse(receipt.exists())
+        saved.rename(path)
+        with patch.object(self.artifacts.calls, 'run', side_effect=AssertionError('duplicate write')):
+            self.assertTrue(self.artifacts.archive('example', evidence)['content_verified'])
+        self.assertTrue(receipt.exists())
+
+    def test_retry_rechecks_predecessor_after_download_validation(self):
+        evidence, call = self.failed_archive_delivery()
+        path = call/'result.json'
+        original = retained(path)
+        check = self.artifacts._check_download
+        def change(*args):
+            check(*args)
+            path.write_bytes(model.canonical(dict(response_json(original), reason='TIMEOUT')))
+        with patch.object(self.artifacts, '_check_download', side_effect=change), \
+                patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            with self.assertRaises(ControlError):
+                self.artifacts.archive('example', evidence)
+            run.assert_not_called()
+        self.assertFalse(call.with_name(call.name + '-retry-1').exists())
+        path.write_bytes(original)
+        self.assertTrue(self.artifacts.archive('example', evidence)['reused'])
+
+    def test_replay_cannot_replace_observed_writer_when_receipt_is_missing(self):
+        evidence, result = self.sealed()
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        receipt = self.artifacts.root/attempt/'receipt.json'
+        receipt.rename(self.root/'held-receipt')
+        call = self.artifacts.calls.root/('archive-' + attempt)
+        output, record = retained(call/'stdout'), retained(call/'result.json')
+        invoke = self.artifacts._call
+        def replace(*args, **kwargs):
+            raw = model.canonical(dict(response_json(output), version_id=str(uuid.uuid4())))
+            changed = response_json(record)
+            changed['files']['stdout'] = dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            (call/'stdout').write_bytes(raw)
+            (call/'result.json').write_bytes(model.canonical(changed))
+            return invoke(*args, **kwargs)
+        with patch.object(self.artifacts, '_call', side_effect=replace), self.assertRaises(ControlError):
+            self.artifacts.archive('example', evidence)
+        self.assertFalse(receipt.exists())
+        (call/'stdout').write_bytes(output)
+        (call/'result.json').write_bytes(record)
+        self.assertEqual(self.artifacts.archive('example', evidence), result)
+        self.assertEqual(retained(receipt), retained(self.root/'held-receipt'))
+
+    def test_same_writer_cannot_report_different_reuse_state(self):
+        evidence = self.unarchived_evidence()
+        invoke = self.artifacts._call
+        def invert(*args, **kwargs):
+            result = invoke(*args, **kwargs)
+            return dict(result, reused=not result['reused'])
+        with patch.object(self.artifacts, '_call', side_effect=invert), self.assertRaises(ControlError):
+            self.artifacts.archive('example', evidence)
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        self.assertFalse((self.artifacts.root/attempt/'receipt.json').exists())
+        with patch.object(self.artifacts.calls, 'run', side_effect=AssertionError('duplicate write')):
+            self.assertFalse(self.artifacts.archive('example', evidence)['reused'])
+        self.assertTrue(self.artifacts.resume('example')['reused'])
+
+    def fill_archive_retries(self, retries):
+        evidence = self.unarchived_evidence()
+        calls = self.artifacts.calls
+        def no_start(argv, **kwargs):
+            calls.not_started(kwargs['call_id'], argv, kwargs['binding'], 'FileNotFoundError')
+        with patch.object(calls, 'run', side_effect=no_start), self.assertRaises(CallNotStarted):
+            self.artifacts.archive('example', evidence)
+        base = 'archive-' + self.store.get_run('example')['attempt']['attempt_id']
+        intent = response_json(retained(calls.root/base/'intent.json'))
+        for index in range(1, retries + 1):
+            with self.assertRaises(CallNotStarted):
+                calls.not_started(base + '-retry-' + str(index), intent['argv'], intent['binding'], 'FileNotFoundError')
+        return evidence, base
+
+    def test_last_archive_retry_can_be_replayed_and_resumed(self):
+        evidence, base = self.fill_archive_retries(99)
+        with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            result = self.artifacts.archive('example', evidence)
+            self.assertEqual(run.call_args.kwargs['call_id'], base + '-retry-100')
+            self.assertEqual(self.artifacts.archive('example', evidence), result)
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.artifacts.resume('example')['version_id'], result['version_id'])
+
+    def test_archive_retry_101_never_starts(self):
+        evidence, base = self.fill_archive_retries(100)
+        with patch.object(self.artifacts.calls, 'run', side_effect=AssertionError('over budget')):
+            with self.assertRaises(ControlError) as limit:
+                self.artifacts.archive('example', evidence)
+        self.assertEqual(limit.exception.code, 'LIMIT')
+        self.assertFalse((self.artifacts.calls.root/(base + '-retry-101')).exists())
+        self.assertFalse(Path(self.artifacts.archive_store).exists())
+
     def test_archive_completed_error_after_commit_reuses_original_version(self):
         self.archive_exit_wrapper()
         with self.assertRaises(ControlError) as failed:
