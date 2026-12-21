@@ -211,18 +211,17 @@ class ArtifactAdapter:
                 break
             original = response_json(retained(directory/'intent.json'))
             self._check_intent(original, call_id, argv, binding)
-            if not (directory/'not-started.json').exists():
+            if not self.calls.proved_not_started(call_id):
                 # Only an explicit subsequent archive invocation can continue a
                 # completed ERROR. The public archive API reconciles the same
                 # producer/operation and refuses conflicting or lost identities.
                 # Unknown output/lifetime still requires resume, not redelivery.
                 if args[0] != 'archive' or not (directory/'result.json').exists():
                     break
-                previous = response_json(retained(directory/'result.json'))
-                if (previous.get('call_id') != call_id or previous['call_closed'] is not True
-                        or previous['reason'] is not None or type(previous['exit_code']) is not int):
+                previous = self.calls.result(call_id)
+                if not previous['call_closed'] or previous['reason'] is not None:
                     break
-                value = response_json(self.calls.read(call_id))
+                value = response_json(self.calls.read(call_id, "stdout", previous))
                 if previous['exit_code'] != 1 or value.get('status') != 'ERROR':
                     break
             m.require(retry < 100, "Archive continuation budget exhausted", "LIMIT")
@@ -232,12 +231,12 @@ class ArtifactAdapter:
             intent = response_json(retained(directory/'intent.json'))
             self._check_intent(intent, call_id, argv, binding)
             m.require((directory/'result.json').exists(), "Original archive call has no exit/EOF proof", "PENDING")
-            result = response_json(retained(directory/'result.json'))
+            result = self.calls.result(call_id)
         else:
             result = self.calls.run(argv, call_id=call_id, binding=binding)
         m.require(result.get("call_id") == call_id, "Archive CLI result belongs to another call", "IDENTITY_CONFLICT")
         m.require(result["call_closed"] is True and result["reason"] is None, "Archive CLI outcome remains unresolved", "CALL_UNKNOWN")
-        value = response_json(self.calls.read(call_id))
+        value = response_json(self.calls.read(call_id, "stdout", result))
         m.require(type(result["exit_code"]) is int and result["exit_code"] == 0 and value.get("status") != "ERROR",
                   "Archive CLI failed; retain the original store and reconcile", "ARCHIVE_ERROR")
         return value

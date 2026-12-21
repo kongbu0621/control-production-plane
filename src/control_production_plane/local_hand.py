@@ -90,14 +90,25 @@ class LocalHandAdapter:
             m.require(uid == self.config["server_uid"], "Socket server identity differs", "IDENTITY_CONFLICT")
         return info.st_dev, info.st_ino
 
+    def _invocation(self, tool, arguments):
+        argv = self.config["command"] + ["--socket", self.config["socket"], tool,
+                                         "--json", m.canonical(arguments).decode()]
+        binding = dict(tool=tool, arguments=arguments, store_id=self.store.identity["store_id"],
+                       config_sha256=m.digest(self.config))
+        return argv, binding
+
+    def _check_intent(self, action):
+        call_id = action['action_id']
+        argv, binding = self._invocation(TOOLS[action['kind']], action['payload'])
+        intent = response_json(retained(self.calls.root/call_id/'intent.json'))
+        m.require(m.canonical(intent) == m.canonical(dict(call_id=call_id, argv=argv, binding=binding)),
+                  "Retained call differs from action", "IDENTITY_CONFLICT")
+
     def _tool(self, tool, arguments, *, call_id=None):
         api = contract()
         m.require(api.TOOL_SCHEMA_DIGEST == self.config["binding"]["tool_schema_digest"],
                   "Installed client contract differs from bound schema", "IDENTITY_CONFLICT")
-        argv = self.config["command"] + ["--socket", self.config["socket"], tool,
-                                            "--json", m.canonical(arguments).decode()]
-        binding = dict(tool=tool, arguments=arguments, store_id=self.store.identity["store_id"],
-                       config_sha256=m.digest(self.config))
+        argv, binding = self._invocation(tool, arguments)
         try:
             api.validate_tool_args(tool, arguments)
             before = self._endpoint()
@@ -108,19 +119,24 @@ class LocalHandAdapter:
                 raise
             raise m.ControlError("PREFLIGHT_FAILED", "Local CLI input or endpoint is unavailable") from exc
         result = self.calls.run(argv, call_id=call_id, binding=binding)
+        m.require(call_id is None or result['call_id'] == call_id, "CLI call differs from action", "IDENTITY_CONFLICT")
         m.require(self._endpoint() == before, "Endpoint changed during the call; retain original result", "IDENTITY_CONFLICT")
         publish(self.calls.root/result["call_id"]/"endpoint.json", m.canonical(dict(
-            config_sha256=m.digest(self.config), socket_identity=list(before))))
+            call_id=result["call_id"], config_sha256=m.digest(self.config), socket_identity=list(before))))
         m.require(result["call_closed"] and result["reason"] is None,
                   "CLI output or lifetime is incomplete; retain original call", "CALL_UNKNOWN")
+        value, raw = self._read_response(result)
+        return value, result, sha(raw)
+
+    def _read_response(self, result):
         name = "stdout" if result["exit_code"] == 0 else "stderr"
-        raw = self.calls.read(result["call_id"], name)
+        raw = self.calls.read(result["call_id"], name, result)
         value = response_json(raw)
         if result["exit_code"] != 0:
             m.require(result["exit_code"] == 2 and type(value.get("error")) is dict
                       and type(value["error"].get("code")) is str, "Invalid CLI error response", "PROTOCOL_ERROR")
             value = {"remote_error": value["error"]["code"]}
-        return value, result, sha(raw)
+        return value, raw
 
     def capabilities(self):
         profiles, cursor, seen = [], None, set()
@@ -228,14 +244,19 @@ class LocalHandAdapter:
             return dict(response=self._summary(action, value, result, digest), call_closed=result["call_closed"])
         try:
             receipt = self.store.perform(action_id, self.config["binding"], invoke, preflight=preflight, knowledge=knowledge)
-        except m.ControlError:
+        except m.ControlError as exc:
             # Only a completed local CLI record proves both exit and pipe EOF.
             path = self.calls.root / action_id / "result.json"
             if path.exists() and self.store.get_action(action_id)["state"] == "RESPONDED":
-                result = response_json(retained(path))
-                if result.get("call_closed"):
-                    self.store.execute(dict(schema="production-plane-v1", request_id="close:" + action_id,
-                        operation="close_call", body=dict(action_id=action_id, evidence_ref="cli:" + action_id)))
+                try:
+                    self._check_intent(action)
+                    result = self.calls.result(action_id)
+                except (m.ControlError, OSError) as invalid:
+                    exc.add_note("Retained CLI closure could not be confirmed: " + str(invalid))
+                else:
+                    if result["call_closed"]:
+                        self.store.execute(dict(schema="production-plane-v1", request_id="close:" + action_id,
+                            operation="close_call", body=dict(action_id=action_id, evidence_ref="cli:" + action_id)))
             raise
         self._observe(action_id)
         return receipt
@@ -255,30 +276,32 @@ class LocalHandAdapter:
             self.store.execute(dict(schema="production-plane-v1", request_id="observe:" + action_id,
                                     operation="observe", body=observation))
 
-    def reconcile(self, action_id):
-        """Replay local response recording from complete retained bytes; no CLI call."""
-        action = self.store.get_action(action_id)
+    def _retained_response(self, action):
+        action_id = action["action_id"]
         directory = self.calls.root / action_id
-        intent = response_json(retained(directory / "intent.json"))
-        m.require(intent["binding"] == dict(tool=TOOLS[action["kind"]], arguments=action["payload"],
-            store_id=self.store.identity["store_id"], config_sha256=m.digest(self.config)),
-            "Retained call differs from action", "IDENTITY_CONFLICT")
-        if (directory/'not-started.json').exists():
-            self.store.execute(dict(schema="production-plane-v1", request_id="not-started:" + action_id,
-                operation="not_started", body=dict(action_id=action_id, evidence_ref="cli:" + action_id)))
-            return self.store.get_action(action_id)
         m.require((directory/'result.json').exists() and (directory/'endpoint.json').exists(),
                   "Original call lacks completed collection or endpoint verification", "PENDING")
         endpoint = response_json(retained(directory/'endpoint.json'))
-        m.require(endpoint.get('config_sha256') == m.digest(self.config), "Endpoint binding differs", "IDENTITY_CONFLICT")
-        result = response_json(retained(directory / "result.json"))
+        socket_id = endpoint.get('socket_identity')
+        # Earlier endpoint observations omitted call_id. Do not probe a live
+        # socket to reconstruct a historical endpoint after a restart.
+        m.require(endpoint.get('call_id', action_id) == action_id and endpoint.get('config_sha256') == m.digest(self.config)
+                  and type(socket_id) is list and len(socket_id) == 2 and all(type(n) is int and n >= 0 for n in socket_id),
+                  "Endpoint binding differs", "IDENTITY_CONFLICT")
+        result = self.calls.result(action_id)
         m.require(result["call_closed"] and result["reason"] is None, "Original collection remains incomplete", "PENDING")
-        raw = self.calls.read(action_id, "stdout" if result["exit_code"] == 0 else "stderr")
-        value = response_json(raw)
-        if result["exit_code"]:
-            m.require(result["exit_code"] == 2 and isinstance(value.get("error"), dict), "Invalid retained error", "PROTOCOL_ERROR")
-            value = dict(remote_error=value["error"]["code"])
-        summary = self._summary(action, value, result, sha(raw))
+        value, raw = self._read_response(result)
+        return self._summary(action, value, result, sha(raw)), value, raw
+
+    def reconcile(self, action_id):
+        """Replay local response recording from complete retained bytes; no CLI call."""
+        action = self.store.get_action(action_id)
+        self._check_intent(action)
+        if self.calls.proved_not_started(action_id):
+            self.store.execute(dict(schema="production-plane-v1", request_id="not-started:" + action_id,
+                operation="not_started", body=dict(action_id=action_id, evidence_ref="cli:" + action_id)))
+            return self.store.get_action(action_id)
+        summary, _, _ = self._retained_response(action)
         if action["response"] != summary:
             self.store.execute(dict(schema="production-plane-v1", request_id="reconcile:" + action_id,
                 operation="respond", body=dict(action_id=action_id, response=summary, call_closed=True)))
@@ -290,15 +313,14 @@ class LocalHandAdapter:
         from local_hand_jobs.evidence_client import BoundedFileWriter, EvidenceClient
         action = self.store.get_action(action_id)
         state = self.store.get_run(action["run_id"])
-        self.preflight(state, "query")
         m.require(action["attempt_id"] == state["attempt"]["attempt_id"]
                   and action["kind"] in ("submit", "query", "cancel"), "Status action differs from current attempt", "CONFLICT")
-        raw = self.calls.read(action_id)
-        m.require(sha(raw) == (action["response"] or {}).get("response_sha256"),
+        self._check_intent(action)
+        summary, value, raw = self._retained_response(action)
+        m.require(m.canonical(summary) == m.canonical(action["response"]),
                   "No matching confirmed status bytes", "IDENTITY_CONFLICT")
-        value = response_json(raw)
         seal = successful_job_seal(value)
-        self._summary(action, value, response_json(retained(self.calls.root/action_id/'result.json')), sha(raw))
+        self.preflight(state, "query")
         operation = value["operation_id"]
         artifacts, cursor, catalog, seen = [], None, None, set()
         for _ in range(16):

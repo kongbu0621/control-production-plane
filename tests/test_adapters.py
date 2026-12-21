@@ -112,6 +112,53 @@ else:
         finally:
             if child.poll() is None: child.kill(); child.wait(timeout=2)
 
+    def test_stop_proof_requires_the_original_call_and_no_contradiction(self):
+        argv = [sys.executable, '-c', 'pass']
+        with self.assertRaises(CallNotStarted):
+            self.calls.not_started('first', argv, None, 'FileNotFoundError')
+        directory = self.calls.root/'first'
+        marker = retained(directory/'not-started.json')
+        for name in ('process.json', 'exit-observed.json', 'stdout', 'stderr', 'result.json', 'endpoint.json'):
+            with self.subTest(name=name):
+                publish(directory/name, b'{}')
+                with self.assertRaises(ControlError):
+                    self.calls.stopped('first')
+                (directory/name).unlink()
+        self.assertTrue(self.calls.stopped('first'))
+        other = self.calls.root/'second'
+        other.mkdir(mode=0o700)
+        publish(other/'intent.json', model.canonical(dict(argv=argv, binding=None, call_id='second')))
+        publish(other/'not-started.json', marker)
+        with self.assertRaises(ControlError):
+            with self.calls.serial(): pass
+        (other/'not-started.json').unlink()
+        self.calls.run(argv, call_id='third')
+        publish(other/'result.json', retained(self.calls.root/'third'/'result.json'))
+        with self.assertRaises(ControlError):
+            with self.calls.serial(): pass
+
+    def test_malformed_process_identity_cannot_prove_a_live_child_has_stopped(self):
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            directory = self.calls.root/'active'
+            directory.mkdir(mode=0o700)
+            ticks = Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+            process = dict(call_id='active', pid=child.pid, start_ticks=ticks,
+                           boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+            path = directory/'process.json'
+            publish(path, model.canonical(process))
+            self.assertFalse(self.calls.stopped('active'))
+            for change in (dict(start_ticks=int(ticks)), dict(boot_id=False), dict(pid=True),
+                           dict(call_id='other', start_ticks='0')):
+                with self.subTest(change=change):
+                    path.write_bytes(model.canonical(dict(process, **change)))
+                    with self.assertRaises(ControlError):
+                        self.calls.stopped('active')
+                    self.assertFalse((directory/'exit-observed.json').exists())
+            self.assertIsNone(child.poll())
+        finally:
+            child.kill()
+            child.wait(timeout=2)
 
 
 @unittest.skipUnless(HAS_DEPENDENCIES, 'Install verified Local Hand and Ledger wheels for adapter integration')
@@ -311,6 +358,146 @@ class AdapterTests(unittest.TestCase):
         self.adapter.reconcile(action)
         self.assertEqual(len(self.requests),count)
         self.assertIsNotNone(self.store.get_run('example')['attempt']['prepared_request'])
+
+    def interrupted_action(self, kind, operation='respond'):
+        action = self.queue(kind)
+        real = self.store.execute
+        def fail(request, **kwargs):
+            if request['operation'] == operation:
+                raise ControlError('STORAGE_ERROR', 'Synthetic interruption before local recording')
+            return real(request, **kwargs)
+        with patch.object(self.store, 'execute', side_effect=fail), self.assertRaises(ControlError) as failed:
+            self.adapter.perform(action)
+        self.assertEqual(failed.exception.code, 'STORAGE_ERROR')
+        self.assertEqual(self.store.get_action(action)['state'], 'MAY_HAVE_RUN')
+        return action
+
+    def test_no_start_marker_cannot_refund_a_dispatched_submission(self):
+        self.perform('prepare')
+        action = self.interrupted_action('submit')
+        before = self.store.recover('example')
+        marker = self.adapter.calls.root/action/'not-started.json'
+        publish(marker, model.canonical(dict(call_id=action, error='FileNotFoundError')))
+        with self.assertRaises(ControlError):
+            self.adapter.reconcile(action)
+        self.assertEqual(self.store.recover('example'), before)
+        self.assertEqual(before['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.assertEqual(before['run']['counters']['attempts'], 1)
+        with self.assertRaises(ControlError):
+            self.queue('submit')
+        marker.unlink()
+        saved = self.adapter.reconcile(action)
+        self.assertEqual(saved['response']['observation']['remote_state'], 'RUNNING')
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_interrupted_no_start_requires_original_proof_before_refund(self):
+        self.perform('prepare')
+        real = CliCalls.run
+        def missing(calls, argv, **kwargs):
+            if 'lh_job_submit' in argv:
+                return calls.not_started(kwargs['call_id'], argv, kwargs['binding'], 'FileNotFoundError')
+            return real(calls, argv, **kwargs)
+        with patch.object(CliCalls, 'run', missing):
+            action = self.interrupted_action('submit', 'not_started')
+        before = self.store.recover('example')
+        marker = self.adapter.calls.root/action/'not-started.json'
+        original = response_json(retained(marker))
+        for change in (dict(call_id='other'), dict(error=False), dict(error=''), dict(extra=1)):
+            with self.subTest(change=change):
+                marker.write_bytes(model.canonical(dict(original, **change)))
+                with self.assertRaises(ControlError):
+                    self.adapter.reconcile(action)
+                self.assertEqual(self.store.recover('example'), before)
+        marker.write_bytes(model.canonical(original))
+        for _ in range(2):
+            self.assertEqual(self.adapter.reconcile(action)['state'], 'NOT_SENT')
+        self.assertEqual(self.store.get_run('example')['counters']['attempts'], 0)
+        self.perform('submit')
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_identical_queries_cannot_exchange_retained_results(self):
+        from control_production_plane.knowledge import feedback_material
+        self.perform('prepare')
+        self.perform('submit')
+        first = self.interrupted_action('query')
+        self.status = dict(operation_id=self.request['operation_id'], request_digest=self.request['request_digest'],
+            lifecycle='TERMINAL', phase='EXITED', outcome='SUCCEEDED', evidence='SEALED',
+            exit_proof=dict(future_start_blocked=True, tree_exited=True, writers_stopped=True),
+            seal_refs=[dict(seal_id='job-seal', seal_sha256='a'*64)])
+        second = self.interrupted_action('query')
+        before = self.store.recover('example')
+        calls = len(self.requests)
+        one, two = (self.adapter.calls.root/k for k in (first, second))
+        self.assertEqual(response_json(retained(one/'intent.json'))['argv'],
+                         response_json(retained(two/'intent.json'))['argv'])
+        originals = {name:retained(one/name) for name in ('stdout', 'result.json')}
+        for name in originals:
+            (one/name).write_bytes(retained(two/name))
+        with self.assertRaises(ControlError) as failed:
+            self.adapter.reconcile(first)
+        self.assertEqual(failed.exception.code, 'IDENTITY_CONFLICT')
+        self.assertEqual(self.store.recover('example'), before)
+        usage = dict(consumer_ref='demo:p', task_ref='demo:task', context={})
+        def outcome():
+            return feedback_material(self.store.identity['store_id'], self.store.get_run('example'),
+                                     usage, 'synthetic')['claimed_outcome']
+        self.assertEqual(outcome(), 'UNKNOWN')
+        for name, raw in originals.items():
+            (one/name).write_bytes(raw)
+        for action, expected in ((first, 'UNKNOWN'), (second, 'SUCCEEDED')):
+            result = self.adapter.reconcile(action)
+            self.assertEqual(result['response']['observation']['evidence_ref'], 'cli:' + action)
+            self.assertEqual(outcome(), expected)
+        self.assertEqual(len(self.requests), calls)
+
+    def test_local_reconciliation_requires_exact_retained_metadata(self):
+        action = self.interrupted_action('prepare')
+        directory = self.adapter.calls.root/action
+        before = self.store.get_action(action)
+        for name, changes in (
+                ('intent', [dict(call_id='other'), dict(argv=['/other'])]),
+                ('endpoint', [dict(call_id='other'), dict(socket_identity=[]), dict(socket_identity=[True, 1])]),
+                ('result', [dict(exit_code=False), dict(exit_code=0.0), dict(call_closed=1)])):
+            path = directory/(name+'.json')
+            original = retained(path)
+            for change in changes:
+                with self.subTest(name=name, change=change):
+                    path.write_bytes(model.canonical(dict(response_json(original), **change)))
+                    with self.assertRaises(ControlError):
+                        self.adapter.reconcile(action)
+                    self.assertEqual(self.store.get_action(action), before)
+            path.write_bytes(original)
+        endpoint = directory/'endpoint.json'
+        # Historical records have no call ID in the socket observation.
+        saved = response_json(retained(endpoint))
+        saved.pop('call_id', None)
+        endpoint.write_bytes(model.canonical(saved))
+        self.assertEqual(self.adapter.reconcile(action)['response']['state'], 'READY')
+
+    def test_damaged_exit_record_leaves_the_original_call_open(self):
+        action = self.queue('prepare')
+        real = self.adapter.calls.run
+        original = None
+        def damaged(argv, **kwargs):
+            nonlocal original
+            result = real(argv, **kwargs)
+            if kwargs.get('call_id') == action:
+                path = self.adapter.calls.root/action/'result.json'
+                original = retained(path)
+                path.write_bytes(model.canonical(dict(result, call_id='other')))
+            return result
+        with patch.object(self.adapter.calls, 'run', side_effect=damaged), self.assertRaises(ControlError) as error:
+            self.adapter.perform(action)
+        self.assertEqual(error.exception.code, 'CALL_UNKNOWN')
+        self.assertTrue(error.exception.dispatch_recorded)
+        self.assertFalse(self.store.get_action(action)['call_closed'])
+        self.assertIsNone(self.store.get_run('example')['attempt']['prepared_request'])
+        directory = self.adapter.calls.root/action
+        (directory/'result.json').write_bytes(original)
+        recovered = self.adapter.reconcile(action)
+        self.assertTrue(recovered['call_closed'])
+        self.assertEqual(recovered['response']['state'], 'READY')
+        self.assertEqual(sum(r['tool']=='lh_job_prepare' for r in self.requests), 1)
 
     def test_saved_status_survives_observe_failure_and_blocks_non_acceptance(self):
         self.perform('prepare')
@@ -659,6 +846,37 @@ class AdapterTests(unittest.TestCase):
         second=self.artifacts.archive('example',evidence)
         self.assertEqual(first,second)
         self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests),1)
+
+    def test_no_start_marker_cannot_replay_a_completed_archive(self):
+        evidence, archived = self.sealed()
+        state = self.store.get_run('example')
+        call = 'archive-' + state['attempt']['attempt_id']
+        marker = self.artifacts.calls.root/call/'not-started.json'
+        publish(marker, model.canonical(dict(call_id=call, error='FileNotFoundError')))
+        with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            with self.assertRaises(ControlError):
+                self.artifacts.archive('example', evidence)
+            run.assert_not_called()
+            marker.unlink()
+            self.assertEqual(self.artifacts.archive('example', evidence), archived)
+            run.assert_not_called()
+        self.assertEqual(self.store.get_run('example'), state)
+
+    def test_download_rejects_result_from_another_call_even_for_identical_bytes(self):
+        evidence = self.unarchived_evidence()
+        action = response_json(retained(self.root/'download'/'binding.json'))['action_id']
+        other = self.perform('query')
+        self.assertEqual(self.adapter.calls.read(action), self.adapter.calls.read(other))
+        path = self.adapter.calls.root/action/'result.json'
+        original = retained(path)
+        path.write_bytes(retained(self.adapter.calls.root/other/'result.json'))
+        count = len(self.requests)
+        with self.assertRaises(ControlError):
+            self.adapter.download(action, self.root/'wrong')
+        self.assertEqual(len(self.requests), count)
+        self.assertFalse((self.root/'wrong').exists())
+        path.write_bytes(original)
+        self.assertEqual(self.adapter.download(action, self.root/'fresh')['seal'], evidence['seal'])
 
     def test_archive_completed_input_failure_can_continue_with_original_inputs(self):
         original = CliCalls.run
