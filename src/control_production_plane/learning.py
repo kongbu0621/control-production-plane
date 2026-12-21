@@ -7,7 +7,8 @@ import hashlib
 import json
 
 from . import model as m
-from .knowledge import KnowledgeAdapter, context_value, encoded, feedback_material, historical
+from .knowledge import (KnowledgeAdapter, _require_current_feedback, context_value,
+                        encoded, feedback_material, historical)
 
 SOURCE_FIELDS = ('candidate_id', 'run_id', 'attempt_id', 'explanation', 'evidence_refs',
                  'artifact_versions', 'goal_digest', 'revision', 'operation_id', 'binding')
@@ -72,6 +73,17 @@ def save(db, candidate):
                (m.canonical(candidate).decode(), candidate['candidate_id']))
 
 
+def _delivery_attempt(store, db, candidate, *, claimed=None):
+    current = store._load(db, candidate['run_id'])
+    original = historical(store, db, current, candidate['revision'])
+    m.require(original['attempt']['attempt_id'] == candidate['attempt_id']
+              and original['attempt']['operation_id'] == candidate['operation_id']
+              and original['goal_digest'] == candidate['goal_digest'] and original['binding'] == candidate['binding'],
+              'Candidate differs from its original production attempt', 'IDENTITY_CONFLICT')
+    _require_current_feedback(store, db, current, original, claimed=claimed)
+    return original
+
+
 def record_intent(store, db, body):
     m.fields(body, 'candidate_id knowledge_store_id scope proposal')
     m.identity(body['knowledge_store_id'])
@@ -85,12 +97,7 @@ def record_intent(store, db, body):
                   'Original delivery binds different destination or content', 'CONFLICT')
         capacity(candidate)
         return dict(run_id=candidate['run_id'], candidate_id=candidate['candidate_id'])
-    current = store._load(db, candidate['run_id'])
-    original = historical(store, db, current, candidate['revision'])
-    m.require(original['attempt']['attempt_id'] == candidate['attempt_id']
-              and original['attempt']['operation_id'] == candidate['operation_id']
-              and original['goal_digest'] == candidate['goal_digest'] and original['binding'] == candidate['binding'],
-              'Candidate differs from its original production attempt', 'IDENTITY_CONFLICT')
+    original = _delivery_attempt(store, db, candidate)
     accepted = original['attempt'].get('candidate')
     for ref in candidate['artifact_versions']:
         m.require(accepted is not None and all(ref[k] == accepted[k] for k in ('artifact_id', 'version_id')),
@@ -188,8 +195,15 @@ class LearningAdapter(KnowledgeAdapter):
                 if exc.code != 'NOT_FOUND':
                     raise
                 m.require(record['receipts'][op] is None, 'Previously committed K receipt missing', 'IDENTITY_CONFLICT')
-                # K guarantees same-key recovery, including an unfinished material publication.
-                # No production action is submitted by this adapter.
+                # Each lookup can overlap a late execution reply. Both publication
+                # and proposal depend on the same frozen material. Already committed
+                # receipts can still be acknowledged while its outcome is disputed.
+                with self.store._reading() as db:
+                    db.execute('BEGIN')
+                    m.require(m.canonical(load(db, candidate_id)) == m.canonical(candidate),
+                              'Learning delivery changed during lookup', 'CONFLICT')
+                    material = record['requests']['publish_material']['body']
+                    _delivery_attempt(self.store, db, candidate, claimed=material['claimed_outcome'])
                 receipt = k.execute(encoded(req))['receipt']
             body = dict(candidate_id=candidate_id, operation=op, receipt=receipt)
             self.store.execute(self._command('learning_ack', body, 'ack'), lease=lease)

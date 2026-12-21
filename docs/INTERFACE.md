@@ -209,6 +209,8 @@ proposal 恰含 `kind content conditions context gaps material_ids`。kind 为 1
 
 适配器使用两个本地命令（均需原执行租约）：`learning_intent` 的 body 为 candidate_id、knowledge_store_id、scope、proposal；`learning_ack` 为 candidate_id、operation、receipt。它们与 P 事件和本地回执同事务提交，应由适配器构造。直接写入的回执仍处于受信本地调用边界内，不是外部身份认证。`recover` 继续报告生产与知识采用调用；学习投递用原 candidate_id 经 show-learning/resume-learning 接续。
 
+首次保存投递意图前，P 按原尝试核对执行回执。发布材料或登记提案前，若 K 查不到该步的原回执，P 会重新核对投递记录、原修订的执行状态与材料声明的结果。原终态存在冲突或原尝试已不支持材料中明确的结果时，返回 `PENDING`。首次检查未通过时不创建投递意图。已有请求和回执保持，K 已提交的步骤仍可补记回执。处理方式见[学习候选投递](KNOWLEDGE.md#投递明确的学习候选)。
+
 材料保留首次投递时的原尝试观察，晚到的取消、修订或结果不会重写它。候选说明和 evidence_refs 是调用方声明；artifact_versions 需与原尝试已记录成果匹配，但本适配器不重新下载成果原件。额外 K 材料由 propose 核对，缺失时保留已完成发布及待决提案。投递不调用 review/start_use，不修改生产状态或业务预算。投递字段自 `0.1.0a5` 引入；超过 128 字符的作用域需使用 `0.1.0a6` 或兼容后续版本，不回退不支持这些记录的旧写入者。
 
 ## 请求作用域长度（0.1.0a6）
