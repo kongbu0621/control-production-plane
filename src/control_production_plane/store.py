@@ -372,6 +372,8 @@ class ControlStore:
                 next_step = "REVIEW_OBSERVED_RESULT"
             elif attempt["submission_recorded"]:
                 next_step = "QUERY_ORIGINAL_TASK"
+            elif history := self._execution_history(db, state):
+                next_step = "REVIEW_OBSERVED_RESULT" if history == "EXITED" else "QUERY_ORIGINAL_TASK"
             elif state["cancel"]:
                 next_step = "NO_NEW_SUBMISSION"
             elif pending:
@@ -383,7 +385,7 @@ class ControlStore:
                     "queued_actions": queued, "pending_knowledge_calls": [k for k, v in state.get("knowledge_calls", {}).items() if v["state"] == "PENDING"],
                     "external_calls_made": 0}
 
-    def execute(self, request, *, lease=None, _knowledge_check=None):
+    def execute(self, request, *, lease=None, _knowledge_check=None, _missing_query=None):
         """Commit a bounded local command; receipts and domain changes are atomic."""
         if type(request) is bytes:
             request = m.decode(request)
@@ -408,6 +410,13 @@ class ControlStore:
         try:
             with self._connection() as db:
                 db.execute("BEGIN IMMEDIATE")
+                if _missing_query is not None:
+                    # An adapter may be catching up after another submission
+                    # already replaced the one this query could observe.
+                    m.require(operation == 'observe', 'Expected a query observation')
+                    if not self._missing_query_current(db, _missing_query, request['body']):
+                        db.rollback()
+                        return None  # Original response retained, no new observation.
                 old = db.execute("SELECT fingerprint,result FROM receipts WHERE request_id=?", (request["request_id"],)).fetchone()
                 if old:
                     m.require(old[0] == fingerprint, "Request ID already binds different content", "CONFLICT")
@@ -494,6 +503,8 @@ class ControlStore:
             and state["attempt"].get("decision", {}).get("decision") == "REJECT")))
         m.require(not state["cancel"] and revisable,
                   "Revise only before submission or after exited failure or rejected candidate", "NOT_READY")
+        if not state["attempt"]["submission_recorded"] and not (observation and observation["exited"]):
+            self._require_no_execution_observed(db, state)
         m.require(not self._pending(db, body["run_id"]), "Old calls remain unclosed", "PENDING")
         m.require(state["revision"] < 100, "Plan revision limit reached", "LIMIT")
         m.require(state["counters"]["attempts"] < state["budget"]["max_attempts"], "Business attempt budget exhausted", "LIMIT")
@@ -535,6 +546,8 @@ class ControlStore:
             payload = {"operation_id": attempt["operation_id"], "expected_request_digest": attempt["prepared_request"]["request_digest"], "target": {"kind": "job"}}
         else:
             payload = {"operation_id": attempt["operation_id"]}
+        if kind in ("prepare", "submit"):
+            self._require_no_execution_observed(db, state)
         action = dict(body, payload=payload, state="QUEUED", call_closed=False, response=None)
         db.execute("INSERT INTO actions VALUES (?,?,?)", (body["action_id"], body["run_id"], m.canonical(action).decode()))
         return {"run_id": body["run_id"], "action_id": body["action_id"]}
@@ -554,13 +567,17 @@ class ControlStore:
         if kind in ("prepare", "submit"):
             m.require(not state["cancel"] and not state["attempt"]["submission_recorded"]
                       and not state["attempt"].get("maintenance_stop"), "New submission prohibited", "NOT_READY")
+            # A previously unreadable query can be reconciled after a
+            # no-start or non-acceptance proof, even after this action queued.
+            self._require_no_execution_observed(db, state)
             m.require(time.time() < state["budget"]["deadline_utc"], "New execution deadline expired", "LIMIT")
             m.require(not [a for a in self._pending(db, state["run_id"]) if a["kind"] != "query"], "Original call is not closed", "PENDING")
             for other_id, document in db.execute("SELECT run_id,document FROM runs WHERE run_id!=?", (state["run_id"],)):
                 other = json.loads(document)
                 observed = other["attempt"]["observation"]
-                m.require(not other["attempt"]["submission_recorded"] or (observed and observed["exited"])
-                          or self._stopped_binding(other),
+                m.require((observed and observed["exited"]) or self._stopped_binding(other)
+                          or (not other["attempt"]["submission_recorded"]
+                              and self._execution_history(db, other) != "UNRESOLVED"),
                           "Another run has an unresolved execution", "PENDING")
                 m.require(not [a for a in self._pending(db, other_id) if a["kind"] != "query"],
                           "Another run has an unresolved call", "PENDING")
@@ -596,6 +613,9 @@ class ControlStore:
                 m.require(response_capacity <= m.MAX_JSON,
                           'No action capacity for the knowledge check and declared response budget', 'LIMIT')
             self._spend(state, "attempts", "max_attempts")
+            # A released submission's NOT_FOUND remains in its action and
+            # observation event. It says nothing about this new dispatch.
+            state["attempt"]["observation"] = None
             state["attempt"]["submission_recorded"] = True
         counter, bound = {"query": ("queries", "max_queries"), "cancel": ("cancellations", "max_cancellations")}.get(kind, ("actions", "max_actions"))
         self._spend(state, counter, bound)
@@ -666,22 +686,53 @@ class ControlStore:
         m.require(action["state"] == "QUEUED", "Preflight failure must precede dispatch", "CONFLICT")
         return {"run_id": action["run_id"], "action_id": action["action_id"], "state": "NOT_DISPATCHED"}
 
-    @staticmethod
-    def _require_no_execution_observed(db, state):
+    @classmethod
+    def _require_no_execution_observed(cls, db, state):
         m.require(state['attempt'].get('maintenance_stop') is None,
                   'Maintenance stop proof cannot release the original submission', 'CONFLICT')
+        m.require(cls._execution_history(db, state) is None,
+                  'Retained execution conflicts with an unsent attempt', 'CONFLICT')
+
+    @classmethod
+    def _execution_history(cls, db, state):
+        """Check for execution even if the current submission reservation is absent."""
         def compatible(observation):
             return isinstance(observation, dict) and (
                 observation.get('remote_state') == 'NOT_FOUND' and observation.get('outcome') == 'UNKNOWN'
                 and observation.get('exited') is False and observation.get('evidence_state') in ('UNKNOWN', 'STAGING'))
         # The adapter records respond and observe in separate transactions. A
         # crash between them must not hide execution already present in a reply.
-        for (raw,) in db.execute("""SELECT json_extract(document,'$.response') FROM actions
+        attempt = state['attempt']
+        found = False
+        for (raw,) in db.execute("""SELECT document FROM actions
                 WHERE run_id=? AND json_extract(document,'$.attempt_id')=?
                 AND json_type(document,'$.response.observation') IS NOT NULL""",
-                (state['run_id'], state['attempt']['attempt_id'])):
-            m.require(compatible(json.loads(raw)['observation']),
-                      'Retained response conflicts with non-acceptance proof', 'CONFLICT')
+                (state['run_id'], attempt['attempt_id'])):
+            action = json.loads(raw)
+            response = action['response']
+            observed = response['observation']
+            if compatible(observed):
+                continue
+            found = True
+            # A late status after release cannot reopen this attempt. A
+            # confirmed exit for the original task can still unblock other runs.
+            if (action['kind'] == 'query' and action['state'] == 'RESPONDED' and action['call_closed'] is True
+                    and action['payload'] == {'operation_id': attempt['operation_id']}
+                    and set(response) in ({'observation'}, {'observation', 'call_id', 'response_sha256'})
+                    and response.get('call_id', action['action_id']) == action['action_id']
+                    and isinstance(observed, dict) and observed.get('exited') is True
+                    and attempt['prepared_request'] is not None):
+                try:
+                    if 'call_id' in response:
+                        m.sha(response['response_sha256'])
+                        m.require(observed.get('evidence_ref') == 'cli:' + action['action_id'],
+                                  'Exit evidence belongs to another query')
+                    cls._validate_observation(state, observed)
+                except ControlError:
+                    continue
+                return 'EXITED'
+        if found:
+            return 'UNRESOLVED'
         positive = db.execute("""SELECT 1 FROM events WHERE run_id=? AND operation='observe'
             AND json_extract(body,'$.attempt_id')=? AND
             (json_extract(body,'$.remote_state')!='NOT_FOUND'
@@ -690,7 +741,9 @@ class ControlStore:
              OR json_extract(body,'$.evidence_state')='SEALED') LIMIT 1""",
             (state['run_id'], state['attempt']['attempt_id'])).fetchone()
         observation = state['attempt']['observation']
-        m.require((observation is None or compatible(observation)) and positive is None, 'Remote observation conflicts with non-acceptance proof', 'CONFLICT')
+        if positive is not None or (observation is not None and not compatible(observation)):
+            return 'UNRESOLVED'
+        return None
 
     def _confirm_not_accepted(self, db, body, lease):
         """Retain a real error response and separately record a trusted proof.
@@ -714,7 +767,9 @@ class ControlStore:
                   'Non-acceptance requires a closed submission error', 'CONFLICT')
         m.identity(action['response']['remote_error'])
         if 'call_id' in action['response']:
-            m.identity(action['response']['call_id']); m.sha(action['response']['response_sha256'])
+            m.require(action['response']['call_id'] == action['action_id'],
+                      'Submission error belongs to another call', 'IDENTITY_CONFLICT')
+            m.sha(action['response']['response_sha256'])
         m.require(action['attempt_id'] == attempt['attempt_id'] and attempt['submission_recorded']
                   and body['operation_id'] == attempt['operation_id'] == action['payload']['operation_id']
                   and body['request_digest'] == action['payload']['request_digest']
@@ -795,12 +850,41 @@ class ControlStore:
         self._save(db, state)
         return {"run_id": action["run_id"], "action_id": action["action_id"], "state": "NOT_SENT"}
 
-    def _observe(self, db, body, lease):
+    def _missing_query_current(self, db, action_id, body):
+        """NOT_FOUND has no remote request digest. Bind it by local dispatch order."""
+        query = self._action(db, action_id)
+        m.require(query['kind'] == 'query' and query['run_id'] == body['run_id']
+                  and query['attempt_id'] == body['attempt_id'] and query['payload']['operation_id'] == body['operation_id']
+                  and query['state'] == 'RESPONDED' and isinstance(query['response'], dict)
+                  and query['response'].get('remote_error') == 'NOT_FOUND'
+                  and body['remote_state'] == 'NOT_FOUND' and body['evidence_ref'] == 'cli:' + action_id,
+                  'Missing status differs from original query', 'IDENTITY_CONFLICT')
+        attempt = self._load(db, query['run_id'])['attempt']
+        if not attempt['submission_recorded'] or attempt['attempt_id'] != query['attempt_id']:
+            return False
+        # Use the existing journal, including for stores written by older
+        # versions. Queue order and wall clock do not imply dispatch order.
+        rows = db.execute("""SELECT e.operation, json_extract(e.body,'$.action_id'),
+                     json_extract(a.document,'$.kind')
+                FROM events e LEFT JOIN actions a ON a.action_id=json_extract(e.body,'$.action_id')
+                WHERE e.run_id=? AND e.operation IN ('dispatch','observe') ORDER BY e.seq DESC""",
+                (query['run_id'],))
+        for operation, dispatched, kind in rows:
+            if operation == 'observe':
+                return False  # An observation was already saved after this query started.
+            m.require(kind in m.KINDS, 'Missing dispatch history', 'STORE_INVALID')
+            if dispatched == action_id:
+                return True
+            if kind == 'submit':
+                return False
+        raise ControlError('STORE_INVALID', 'Original query dispatch missing')
+
+    @staticmethod
+    def _validate_observation(state, body):
         m.fields(body, "run_id attempt_id operation_id request_digest remote_state outcome exited evidence_state evidence_ref")
-        state = self._load(db, body["run_id"])
         attempt = state["attempt"]
-        m.require(attempt["submission_recorded"] and attempt["prepared_request"], "No original submission to observe", "NOT_READY")
-        m.require(body["attempt_id"] == attempt["attempt_id"] and body["operation_id"] == attempt["operation_id"]
+        m.require(body["run_id"] == state["run_id"] and body["attempt_id"] == attempt["attempt_id"]
+                  and body["operation_id"] == attempt["operation_id"]
                   and body["request_digest"] == attempt["prepared_request"]["request_digest"], "Observation identity mismatch", "IDENTITY_CONFLICT")
         m.identity(body["evidence_ref"])
         m.require(body["remote_state"] in ("NOT_FOUND", "RUNNING", "TERMINAL"), "Invalid remote state")
@@ -809,6 +893,13 @@ class ControlStore:
         m.require(type(body["exited"]) is bool, "exited must be boolean")
         m.require(not body["exited"] or body["remote_state"] == "TERMINAL", "Exit requires terminal observation")
         m.require(body["remote_state"] == "TERMINAL" or body["outcome"] == "UNKNOWN", "Nonterminal outcome must be unknown")
+
+    def _observe(self, db, body, lease):
+        m.require(type(body) is dict and "run_id" in body, "Expected observation run")
+        state = self._load(db, body["run_id"])
+        attempt = state["attempt"]
+        m.require(attempt["submission_recorded"] and attempt["prepared_request"], "No original submission to observe", "NOT_READY")
+        self._validate_observation(state, body)
         old = attempt["observation"]
         if old and old["exited"]:
             m.require(body["exited"] and body["remote_state"] == old["remote_state"]

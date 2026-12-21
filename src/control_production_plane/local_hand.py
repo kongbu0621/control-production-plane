@@ -268,13 +268,15 @@ class LocalHandAdapter:
         if not state["attempt"]["submission_recorded"] or action["attempt_id"] != state["attempt"]["attempt_id"]:
             return
         observation = response.get("observation")
+        missing_query = None
         if response.get("remote_error") == "NOT_FOUND" and action["kind"] == "query":
+            missing_query = action_id
             observation = dict(run_id=state["run_id"], attempt_id=action["attempt_id"],
                 operation_id=state["attempt"]["operation_id"], request_digest=state["attempt"]["prepared_request"]["request_digest"],
                 remote_state="NOT_FOUND", outcome="UNKNOWN", exited=False, evidence_state="UNKNOWN", evidence_ref="cli:" + action_id)
         if observation:
             self.store.execute(dict(schema="production-plane-v1", request_id="observe:" + action_id,
-                                    operation="observe", body=observation))
+                                    operation="observe", body=observation), _missing_query=missing_query)
 
     def _retained_response(self, action):
         action_id = action["action_id"]

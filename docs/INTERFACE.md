@@ -113,7 +113,9 @@ store = initialize("/absolute/private/new-control-store")
 
 `confirm_not_accepted` 的 body 恰含 `action_id`、`operation_id`、`request_digest`、`evidence_ref`。它用于真实提交调用已退出、双流完整且返回错误之后，由受信操作者另行核实原执行端确实未接纳任务的接续。证明必须绑定原部署、主体、任务及请求；错误码、超时或一次 NOT_FOUND 都不能单独成为证明，核心不会自动生成这种结论。当前仅接受已闭合提交的 `{remote_error}` 错误响应，或适配器附有 `call_id` 与 `response_sha256` 的同类响应。
 
-该操作保留原 RESPONDED 动作、错误响应和已消耗调用额度，另附 `non_acceptance` 证明；只释放未被实际接纳的业务尝试预留。原尝试和 operation ID 不变，后续显式排队一个新提交动作，重新核对准备、授权、预算与取消状态。其他调用未闭合、请求错位、曾观察到运行/终态或证据封存时拒绝；已保存响应中的观察同样参与检查，即使进程在 respond 后、observe 落账前退出，或后来又查询到 NOT_FOUND，也不能忽略已返回的执行事实；证明与额度释放在同一事务中保存。同一证明重放不重复释放，也不清除后来提交；不同证明不能覆盖原证明。这不同于证明进程/传输从未启动的 `not_started`。
+错误响应带 `call_id` 时，它必须等于原提交的 `action_id`。该操作保留原 RESPONDED 动作、错误响应和已消耗调用额度，另附 `non_acceptance` 证明，只释放未被实际接纳的业务尝试预留。其他调用未闭合、请求错位、曾观察到运行、终态或证据封存时拒绝。已保存响应中的观察同样参与检查，即使进程在 respond 后、observe 落账前退出，或后来又查询到 NOT_FOUND，也不能忽略已返回的执行事实。证明与额度释放在同一事务中保存。同一证明重放不重复释放，也不清除后来提交。不同证明不能覆盖原证明。
+
+原尝试和 operation ID 不变。后续显式排队新提交，重新核对准备、授权、预算与取消状态。新提交下发时清空上次提交的当前 `NOT_FOUND` 观察，原动作、事件和回执仍可查询。释放预留后若有迟到的执行证据，准备和提交在排队与下发时都会再次检查，修订也受限。具体接续见[适配器说明](ADAPTERS.md#中断与失败接续)。
 
 `confirm_stopped` 用于原执行窗口已结束、公共状态仍有缺口的 `workspace.edit`。body 恰含 `run_id`、`attempt_id`、`operation_id`、`request_digest`、`binding_digest`、`evidence_ref`、`future_start_blocked`、`tree_exited`、`writers_stopped`、`effect_scope`。binding_digest 是本运行 binding 的规范化摘要；三个退出字段必须为 true，effect_scope 必须为 TASK_OWNED_COPY。受信维护者须核实原部署、请求、下发单位和进程树身份，原启动能力已被封锁，全部写入者已停止，副作用仅在原任务独立副本；单个 PID 不存在、控制器退出或错误码本身不足以证明。所有原调用必须已闭合。
 

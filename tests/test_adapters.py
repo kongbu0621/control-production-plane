@@ -524,6 +524,136 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.store.get_run('example')['attempt']['observation']['remote_state'], 'RUNNING')
         self.assertEqual(sum(r['tool'] == 'lh_job_submit' for r in self.requests), 1)
 
+    def missing_status(self, tool, args):
+        if tool == 'lh_job_status':
+            return dict(error=dict(code='NOT_FOUND', message='Synthetic missing operation'))
+        return self.respond(tool, args)
+
+    def unconfirmed_submit(self):
+        self.handler = lambda tool, args: None if tool == 'lh_job_submit' else self.respond(tool, args)
+        action = self.perform('submit')
+        self.assertEqual(self.store.get_action(action)['response']['remote_error'], 'IO_UNCERTAIN')
+        self.handler = self.respond
+        return dict(action_id=action, operation_id=self.request['operation_id'],
+                    request_digest=self.request['request_digest'], evidence_ref='demo:independent-proof')
+
+    def test_query_before_submit_cannot_become_an_observation_after_submit(self):
+        self.perform('prepare')
+        self.handler = self.missing_status
+        early = self.perform('query')
+        self.assertEqual(self.store.get_action(early)['response']['remote_error'], 'NOT_FOUND')
+        self.handler = self.respond
+        self.perform('submit')
+        before = self.store.get_run('example')
+        count = len(self.requests)
+        self.adapter.reconcile(early)
+        self.assertEqual(self.store.get_run('example'), before)
+        self.assertEqual(len(self.requests), count)
+
+    def test_query_dispatch_order_survives_same_request_resubmission(self):
+        self.perform('prepare')
+        proof = self.unconfirmed_submit()
+        # Queue both before the second submission. Only one actually runs before it.
+        later = self.queue('query')
+        self.handler = self.missing_status
+        with patch.object(self.adapter, '_observe', side_effect=ControlError('STORAGE_ERROR', 'Delayed observation')):
+            earlier = self.queue('query')
+            with self.assertRaises(ControlError):
+                self.adapter.perform(earlier)
+        self.store.execute(command('confirm_not_accepted', proof))
+        self.unconfirmed_submit()
+        state = self.store.get_run('example')
+        self.assertIsNone(state['attempt']['observation'])
+        self.adapter.reconcile(earlier)
+        self.assertEqual(self.store.get_run('example'), state)
+        self.handler = self.missing_status
+        self.adapter.perform(later)
+        observed = self.store.get_run('example')['attempt']['observation']
+        self.assertEqual(observed['evidence_ref'], 'cli:' + later)
+        self.assertEqual(observed['remote_state'], 'NOT_FOUND')
+        self.assertEqual(observed['request_digest'], proof['request_digest'])
+
+    def test_new_request_does_not_inherit_a_previous_missing_observation(self):
+        from control_production_plane.knowledge import feedback_material
+        self.perform('prepare')
+        proof = self.unconfirmed_submit()
+        self.handler = self.missing_status
+        query = self.perform('query')
+        original = self.store.get_run('example')['attempt']['observation']
+        self.assertEqual(original['evidence_ref'], 'cli:' + query)
+        self.store.execute(command('confirm_not_accepted', proof))
+        self.perform('prepare')
+        self.assertNotEqual(self.request['request_digest'], proof['request_digest'])
+        self.unconfirmed_submit()
+        before = self.store.get_run('example')
+        self.assertIsNone(before['attempt']['observation'])
+        usage = dict(consumer_ref='demo:p', task_ref='demo:task', context={})
+        material = feedback_material(self.store.identity['store_id'], before, usage, 'synthetic')
+        self.assertEqual(material['claimed_outcome'], 'UNKNOWN')
+        self.assertIsNone(json.loads(material['text'])['observation'])
+        self.adapter.reconcile(query)
+        self.assertEqual(self.store.get_run('example'), before)
+        # The old observation and its receipt are still available as history.
+        receipt = self.store.execute(command('observe', original, 'observe:' + query))
+        self.assertTrue(receipt['replayed'])
+        self.assertEqual(self.store.get_run('example'), before)
+
+    def test_query_observation_race_rechecks_dispatch_in_write_transaction(self):
+        self.perform('prepare')
+        proof = self.unconfirmed_submit()
+        self.handler = self.missing_status
+        action = self.queue('query')
+        original = self.store.execute
+        def interleave(request, **kwargs):
+            if request['operation'] == 'observe' and request['request_id'] == 'observe:' + action:
+                original(command('confirm_not_accepted', proof))
+                self.unconfirmed_submit()
+            return original(request, **kwargs)
+        with patch.object(self.store, 'execute', side_effect=interleave):
+            self.adapter.perform(action)
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 2)
+        self.assertIsNone(self.store.get_run('example')['attempt']['observation'])
+        self.assertEqual(self.store.get_action(action)['response']['remote_error'], 'NOT_FOUND')
+
+    def test_delayed_missing_query_preserves_newer_execution_observation(self):
+        self.perform('prepare')
+        self.unconfirmed_submit()
+        self.handler = self.missing_status
+        query = self.interrupted_action('query')
+        self.handler = self.respond
+        current = self.perform('query')
+        state = self.store.get_run('example')
+        self.assertEqual(state['attempt']['observation']['evidence_ref'], 'cli:' + current)
+        self.assertEqual(self.adapter.reconcile(query)['response']['remote_error'], 'NOT_FOUND')
+        self.assertEqual(self.store.get_run('example'), state)
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_late_running_response_after_release_blocks_queued_retry(self):
+        self.perform('prepare')
+        proof = self.unconfirmed_submit()
+        query = self.queue('query')
+        with patch.object(self.adapter, '_summary', side_effect=ControlError('STORAGE_ERROR', 'Synthetic read gap')):
+            with self.assertRaises(ControlError):
+                self.adapter.perform(query)
+        self.assertTrue(self.store.get_action(query)['call_closed'])
+        self.store.execute(command('confirm_not_accepted', proof))
+        retry = self.queue('submit')
+        self.adapter.reconcile(query)
+        self.assertEqual(self.store.get_action(query)['response']['observation']['remote_state'], 'RUNNING')
+        before = self.store.get_run('example')
+        with self.assertRaises(ControlError):
+            self.adapter.perform(retry)
+        self.assertEqual(self.store.get_action(retry)['state'], 'QUEUED')
+        self.assertEqual(self.store.get_run('example'), before)
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+        for kind in ('prepare', 'submit'):
+            with self.subTest(kind=kind), self.assertRaises(ControlError):
+                self.queue(kind)
+        with self.assertRaises(ControlError):
+            self.store.execute(command('revise', dict(run_id='example', expected_revision=1, plan=before['plan'])))
+        self.perform('query')
+
     def late_status(self, kind, *, unrecorded=True, wrong=None, revise_twice=False):
         self.perform('prepare')
         if kind == 'query':
