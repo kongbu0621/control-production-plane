@@ -202,10 +202,15 @@ class ArtifactAdapter:
                   and 'binding' in intent and intent['binding'] in (None, binding),
                   "Original archive call differs", "IDENTITY_CONFLICT")
 
-    def _call(self, args, call_id, *, binding=None):
+    def _archive_calls(self, base_id):
+        return {p.name for p in self.calls.root.iterdir()
+                if p.name == base_id or p.name.startswith(base_id + '-retry-')}
+
+    def _call(self, args, call_id, *, binding=None, before_start=None):
         directory = self.calls.root / call_id
         argv = self.command + args
         base_id = call_id
+        previous_calls = set()
         for retry in range(101):
             if not directory.exists():
                 break
@@ -225,6 +230,7 @@ class ArtifactAdapter:
                 if previous['exit_code'] != 1 or value.get('status') != 'ERROR':
                     break
             m.require(retry < 100, "Archive continuation budget exhausted", "LIMIT")
+            previous_calls.add(call_id)
             call_id = base_id + '-retry-' + str(retry + 1)
             directory = self.calls.root/call_id
         if directory.exists():
@@ -233,6 +239,12 @@ class ArtifactAdapter:
             m.require((directory/'result.json').exists(), "Original archive call has no exit/EOF proof", "PENDING")
             result = self.calls.result(call_id)
         else:
+            if args[0] == 'archive':
+                # Never fill a hole in the call chain. A later retry could
+                # already have written the archive, even without a receipt.
+                m.require(self._archive_calls(base_id) == previous_calls,
+                          "Archive call history is incomplete", "IDENTITY_CONFLICT")
+                before_start()
             result = self.calls.run(argv, call_id=call_id, binding=binding)
         m.require(result.get("call_id") == call_id, "Archive CLI result belongs to another call", "IDENTITY_CONFLICT")
         m.require(result["call_closed"] is True and result["reason"] is None, "Archive CLI outcome remains unresolved", "CALL_UNKNOWN")
@@ -263,6 +275,49 @@ class ArtifactAdapter:
         return ["archive", "--store", self.archive_store, "--producer", request["producer"],
                 "--status", str(Path(evidence["directory"])/'status.json'),
                 "--status-sha256", evidence["status_sha256"], "--evidence-dir", evidence["directory"]]
+
+    def _check_download(self, state, evidence):
+        """Bind the selected download to its own completed status call."""
+        root = Path(evidence["directory"])
+        try:
+            binding = response_json(retained(root/'binding.json'))
+            digest = sha(retained(root/'status.json'))
+        except OSError as exc:
+            raise m.ControlError("STORE_INVALID", "Original download records unavailable") from exc
+        m.fields(binding, "action_id status_sha256 seal")
+        action_id = binding["action_id"]
+        m.uuid4(action_id)
+        m.require(binding["status_sha256"] == digest == evidence["status_sha256"]
+                  and binding["seal"] == evidence["seal"],
+                  "Download differs from the selected status or seal", "IDENTITY_CONFLICT")
+        # Different calls may legitimately export different snapshots. Check
+        # the selected action and current result in the same short P read.
+        with self.store._reading() as db:
+            db.execute("BEGIN")
+            current = self.store._load(db, state["run_id"])
+            attempt = current["attempt"]
+            action = self.store._action(db, action_id)
+            m.require(attempt["attempt_id"] == state["attempt"]["attempt_id"]
+                      and attempt["operation_id"] == evidence["operation_id"]
+                      and action["action_id"] == action_id and action["run_id"] == state["run_id"]
+                      and action["attempt_id"] == attempt["attempt_id"]
+                      and action["kind"] in ("submit", "query", "cancel")
+                      and action["payload"]["operation_id"] == attempt["operation_id"]
+                      and action["state"] == "RESPONDED" and action["call_closed"] is True,
+                      "Download requires the original completed status action", "IDENTITY_CONFLICT")
+            response = action["response"]
+            m.require(isinstance(response, dict) and response.get("call_id") == action_id
+                      and response.get("response_sha256") == digest,
+                      "Status differs from the confirmed response bytes", "IDENTITY_CONFLICT")
+            observed = response.get("observation")
+            self.store._validate_observation(current, observed)
+            m.require(observed["evidence_ref"] == "cli:" + action_id and observed["exited"]
+                      and observed["outcome"] == "SUCCEEDED" and observed["evidence_state"] == "SEALED",
+                      "Download lacks a successful sealed observation", "IDENTITY_CONFLICT")
+            latest = attempt["observation"]
+            m.require(self.store._current_exit(db, current) and latest["outcome"] == "SUCCEEDED"
+                      and latest["evidence_state"] == "SEALED",
+                      "Recheck the original task before archiving", "PENDING")
 
     def _saved_receipt(self, state, evidence):
         path = self.root/state['attempt']['attempt_id']/'receipt.json'
@@ -303,16 +358,30 @@ class ArtifactAdapter:
         root = private_directory(self.root/attempt["attempt_id"])
         request = dict(run_id=run_id, attempt_id=attempt["attempt_id"], producer=state["binding"]["producer"],
                        archive_id=state["binding"]["archive_id"], evidence=evidence)
-        if (root/'archive.json').exists():
+        call_id = "archive-" + attempt["attempt_id"]
+        records = {entry.name for entry in root.iterdir()}
+        if 'archive.json' in records:
             m.require(self._archive_input(state) == request, "Retained archive input differs", "CONFLICT")
             # A prior completed ERROR can otherwise trigger a fresh CLI call
             # even when a later resume has retained a conflicting receipt.
             self._saved_receipt(state, evidence)
         else:
+            m.require('receipt.json' not in records and not self._archive_calls(call_id),
+                      "Original archive input missing for retained history", "IDENTITY_CONFLICT")
             _check_initial_status(state, evidence)
+            self._check_download(state, evidence)
             publish(root/'archive.json', m.canonical(request))
-        call_id = "archive-" + attempt["attempt_id"]
-        result = self._call(self._archive_args(request), call_id, binding=dict(archive_sha256=m.digest(request)))
+
+        # Recheck only when starting a writer, including after interruption.
+        # Replaying completed bytes and public resume need no download files.
+        def before_start():
+            m.require(self._archive_input(state) == request, "Archive input changed before launch", "IDENTITY_CONFLICT")
+            m.require(self._saved_receipt(state, evidence) is None,
+                      "Archive receipt already confirmed; use the retained version", "CONFLICT")
+            self._check_download(state, evidence)
+
+        result = self._call(self._archive_args(request), call_id, binding=dict(archive_sha256=m.digest(request)),
+                            before_start=before_start)
         return self._receipt(state, result, request)
 
     @serial

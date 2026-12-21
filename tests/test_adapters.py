@@ -1784,6 +1784,211 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(corrected['content_verified'])
         self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
 
+    def reject_first_download(self, evidence):
+        attempt = self.store.get_run('example')['attempt']
+        with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            with self.assertRaises(ControlError) as rejected:
+                self.artifacts.archive('example', evidence)
+            run.assert_not_called()
+        self.assertFalse((self.artifacts.root/attempt['attempt_id']/'archive.json').exists())
+        self.assertFalse(Path(self.artifacts.archive_store).exists())
+        self.assertEqual(self.store.get_run('example')['attempt'], attempt)
+        return rejected.exception.code
+
+    def test_another_real_seal_cannot_supply_the_download_binding(self):
+        first = self.unarchived_evidence()
+        path = Path(first['directory'])/'binding.json'
+        original = retained(path)
+        self.snapshot = replace(self.snapshot, event_seq=9, quiescence=replace(self.snapshot.quiescence, event_seq=9),
+            broker_events=(dict(self.snapshot.broker_events[0], seq=9),))
+        seal = self.evidence_store.seal(first['operation_id'])
+        self.status['seal_refs'] = [{key:seal[key] for key in ('seal_id', 'seal_sha256')}]
+        second = self.adapter.download(self.perform('query'), self.root/'second')
+        self.assertNotEqual(first['seal'], second['seal'])
+        path.write_bytes(retained(Path(second['directory'])/'binding.json'))
+        self.assertEqual(self.reject_first_download(first), 'IDENTITY_CONFLICT')
+        # The original authenticated export still works after a later export.
+        path.write_bytes(original)
+        archived = self.artifacts.archive('example', first)
+        self.assertEqual(archived['files']['evidence.seal']['sha256'], first['seal']['seal_sha256'])
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_self_consistent_download_must_match_confirmed_response_bytes(self):
+        evidence = self.unarchived_evidence()
+        root = Path(evidence['directory'])
+        saved = {name:retained(root/name) for name in ('status.json', 'binding.json')}
+        raw = json.dumps(dict(response_json(saved['status.json']), observed_at=12.5)).encode()
+        different = hashlib.sha256(raw).hexdigest()
+        self.assertNotEqual(different, evidence['status_sha256'])
+        (root/'status.json').write_bytes(raw)
+        (root/'binding.json').write_bytes(model.canonical(dict(response_json(saved['binding.json']),
+                                                               status_sha256=different)))
+        self.assertEqual(self.reject_first_download(dict(evidence, status_sha256=different)), 'IDENTITY_CONFLICT')
+        for name, data in saved.items():
+            (root/name).write_bytes(data)
+        receipt = self.artifacts.archive('example', evidence)
+        self.assertEqual(receipt['files']['status.json']['sha256'], evidence['status_sha256'])
+
+    def test_download_cannot_borrow_a_different_status_call(self):
+        evidence = self.unarchived_evidence()
+        path = Path(evidence['directory'])/'binding.json'
+        saved = retained(path)
+        binding = response_json(saved)
+        self.status['observed_at'] = 12.5
+        later = self.perform('query')
+        self.assertNotEqual(self.store.get_action(later)['response']['response_sha256'], binding['status_sha256'])
+        for action in (later, self.queue('query'), str(uuid.uuid4())):
+            path.write_bytes(model.canonical(dict(binding, action_id=action)))
+            self.reject_first_download(evidence)
+        path.write_bytes(saved)
+        self.assertTrue(self.artifacts.archive('example', evidence)['content_verified'])
+
+    def test_incomplete_download_binding_never_freezes_an_archive(self):
+        evidence = self.unarchived_evidence()
+        path = Path(evidence['directory'])/'binding.json'
+        original = retained(path)
+        binding = response_json(original)
+        held = path.with_name('kept-binding')
+        path.rename(held)
+        self.reject_first_download(evidence)
+        path.symlink_to(held)
+        self.reject_first_download(evidence)
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        self.reject_first_download(evidence)
+        path.unlink()
+        wrong = [dict(binding, extra=True), dict(binding, action_id=None), dict(binding, seal=None)]
+        wrong.extend({k:v for k,v in binding.items() if k != field} for field in binding)
+        for data in [b'{', b'{"action_id":1,"action_id":2}'] + [model.canonical(v) for v in wrong]:
+            publish(path, data)
+            self.reject_first_download(evidence)
+            path.unlink()
+        held.rename(path)
+        self.assertTrue(self.artifacts.archive('example', evidence)['content_verified'])
+
+    def test_new_archive_waits_for_recheck_after_running_response(self):
+        evidence = self.unarchived_evidence()
+        success = self.status
+        del self.status
+        with self.assertRaises(ControlError) as conflict:
+            self.perform('query')
+        self.assertEqual(conflict.exception.code, 'CONFLICT')
+        self.assertEqual(self.reject_first_download(evidence), 'PENDING')
+        self.status = success
+        self.perform('query')
+        self.assertTrue(self.artifacts.archive('example', evidence)['content_verified'])
+
+    def test_archive_continuation_rechecks_binding_before_a_new_cli(self):
+        evidence = self.unarchived_evidence()
+        path = Path(evidence['directory'])/'binding.json'
+        saved = retained(path)
+        with patch.object(self.artifacts.calls, 'run', side_effect=OSError('interrupted before CLI')):
+            with self.assertRaises(OSError):
+                self.artifacts.archive('example', evidence)
+        attempt = self.store.get_run('example')['attempt']
+        intent = self.artifacts.root/attempt['attempt_id']/'archive.json'
+        original = retained(intent)
+        path.write_bytes(model.canonical(dict(response_json(saved), status_sha256='0'*64)))
+        with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            with self.assertRaises(ControlError) as conflict:
+                self.artifacts.archive('example', evidence)
+            self.assertEqual(conflict.exception.code, 'IDENTITY_CONFLICT')
+            run.assert_not_called()
+        self.assertEqual(retained(intent), original)
+        path.write_bytes(saved)
+        self.assertTrue(self.artifacts.archive('example', evidence)['content_verified'])
+
+    def test_missing_archive_intent_is_not_recreated_over_call_history(self):
+        evidence, receipt = self.sealed()
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        root = self.artifacts.root/attempt
+        request, saved = root/'archive.json', root/'receipt.json'
+        original = retained(request), retained(saved)
+        request.rename(self.root/'retained-input')
+        for has_receipt in (True, False):
+            if not has_receipt:
+                saved.rename(self.root/'retained-receipt')
+            with self.assertRaises(ControlError) as conflict:
+                self.artifacts.archive('example', evidence)
+            self.assertEqual(conflict.exception.code, 'IDENTITY_CONFLICT')
+            self.assertFalse(request.exists())
+        (self.root/'retained-input').rename(request)
+        (self.root/'retained-receipt').rename(saved)
+        self.assertEqual(self.artifacts.archive('example', evidence), receipt)
+        self.assertEqual((retained(request), retained(saved)), original)
+
+    def test_missing_archive_call_cannot_restart_a_confirmed_write(self):
+        evidence, receipt = self.sealed()
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        call = self.artifacts.calls.root/('archive-' + attempt)
+        held = self.root/'held-call'
+        call.rename(held)
+        with patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            with self.assertRaises(ControlError):
+                self.artifacts.archive('example', evidence)
+            run.assert_not_called()
+        self.assertFalse(call.exists())
+        held.rename(call)
+        self.assertEqual(self.artifacts.archive('example', evidence), receipt)
+
+    def test_later_archive_retry_cannot_be_hidden_by_missing_first_call(self):
+        evidence = self.unarchived_evidence()
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        call = self.artifacts.calls.root/('archive-' + attempt)
+        missing = self.root/'missing-archive-cli'
+        # Fail before launch, then complete the actual retry.
+        original = self.artifacts.calls.run
+        def no_start(argv, **kwargs):
+            return self.artifacts.calls.not_started(kwargs['call_id'], argv, kwargs['binding'], 'FileNotFoundError')
+        with patch.object(self.artifacts.calls, 'run', side_effect=no_start), self.assertRaises(CallNotStarted):
+            self.artifacts.archive('example', evidence)
+        archived = self.artifacts.archive('example', evidence)
+        self.assertTrue(call.with_name(call.name + '-retry-1').is_dir())
+        call.rename(missing)
+        receipt = self.artifacts.root/attempt/'receipt.json'
+        receipt.rename(self.root/'held-receipt')
+        with patch.object(self.artifacts.calls, 'run', wraps=original) as run:
+            with self.assertRaises(ControlError):
+                self.artifacts.archive('example', evidence)
+            run.assert_not_called()
+        self.assertFalse(call.exists())
+        self.assertFalse(receipt.exists())
+        missing.rename(call)
+        with patch.object(self.artifacts.calls, 'run', side_effect=AssertionError('duplicate write')):
+            self.assertEqual(self.artifacts.archive('example', evidence), archived)
+        self.assertEqual(retained(receipt), retained(self.root/'held-receipt'))
+
+    def test_archive_intent_change_after_publication_blocks_writer(self):
+        evidence = self.unarchived_evidence()
+        attempt = self.store.get_run('example')['attempt']['attempt_id']
+        request = self.artifacts.root/attempt/'archive.json'
+        delivered = []
+        def drift(path, raw):
+            publish(path, raw)
+            if path == request:
+                delivered.append(raw)
+                path.write_bytes(model.canonical(dict(response_json(raw), producer='demo:other')))
+        with patch('control_production_plane.artifacts.publish', side_effect=drift), \
+                patch.object(self.artifacts.calls, 'run', wraps=self.artifacts.calls.run) as run:
+            with self.assertRaises(ControlError):
+                self.artifacts.archive('example', evidence)
+            run.assert_not_called()
+        self.assertFalse(Path(self.artifacts.archive_store).exists())
+        self.assertEqual(len(delivered), 1)
+        request.write_bytes(delivered[0])
+        self.assertTrue(self.artifacts.archive('example', evidence)['content_verified'])
+
+    def test_archived_receipt_and_readback_survive_missing_download_directory(self):
+        evidence, receipt = self.sealed()
+        Path(evidence['directory']).rename(self.root/'held-export')
+        with patch.object(self.artifacts.calls, 'run', side_effect=AssertionError('duplicate archive')):
+            self.assertEqual(self.artifacts.archive('example', evidence), receipt)
+        self.assertEqual(self.artifacts.resume('example')['files'], receipt['files'])
+        read = self.artifacts.read('example', artifact_id=receipt['artifact_id'], version_id=receipt['version_id'],
+                                   output=self.root/'read-without-export')
+        self.assertEqual(read['source']['seal_id'], evidence['seal']['seal_id'])
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
     def test_status_binding_is_checked_before_first_archive_intent(self):
         evidence = self.unarchived_evidence()
         attempt = self.store.get_run('example')['attempt']['attempt_id']
