@@ -18,6 +18,130 @@ class KnowledgeBoundaryTests(unittest.TestCase):
     queue=fixtures.KnowledgeTests.queue
     submit=fixtures.KnowledgeTests.submit
 
+    def submitted_result(self, *, exited=True):
+        self.a.adopt('example', self.context)
+        self.submit()
+        state = self.p.get_run('example')
+        attempt = state['attempt']
+        observed = dict(run_id='example', attempt_id=attempt['attempt_id'], operation_id=attempt['operation_id'],
+                        request_digest=attempt['prepared_request']['request_digest'], remote_state='TERMINAL',
+                        outcome='SUCCEEDED', exited=exited, evidence_state='SEALED', evidence_ref='demo:original')
+        self.p.execute(command('observe', observed))
+        return observed, key(self.p.identity['store_id'], state, 'complete_use')
+
+    def conflicting_reply(self, original, *, running=True):
+        value = dict(original, remote_state='RUNNING' if running else 'TERMINAL',
+                     outcome='UNKNOWN' if running else 'FAILED', exited=not running,
+                     evidence_state='STAGING', evidence_ref='demo:later')
+        self.p.perform(self.queue('query'), self.spec['binding'],
+                       lambda _: dict(response=dict(observation=value), call_closed=True))
+        if original['exited']:
+            with self.assertRaises(ControlError) as conflict:
+                self.p.execute(command('observe', value))
+            self.assertEqual(conflict.exception.code, 'CONFLICT')
+
+    def test_terminal_disagreement_blocks_new_feedback_before_intent(self):
+        original, cid = self.submitted_result()
+        self.conflicting_reply(original, running=False)
+        with self.assertRaises(ControlError) as pending:
+            self.a.feedback('example', 1, 'synthetic')
+        self.assertEqual(pending.exception.code, 'PENDING')
+        self.assertNotIn(cid, self.p.get_run('example')['knowledge_calls'])
+        self.p.execute(command('observe', dict(original, evidence_ref='demo:confirmed')))
+        self.a.feedback('example', 1, 'synthetic')
+        self.assertEqual(self.p.get_run('example')['knowledge_calls'][cid]['state'], 'COMMITTED')
+
+    def test_terminal_without_exit_cannot_mask_later_running_feedback(self):
+        original, cid = self.submitted_result(exited=False)
+        self.conflicting_reply(original)
+        with self.assertRaises(ControlError) as pending:
+            self.a.feedback('example', 1, 'synthetic')
+        self.assertEqual(pending.exception.code, 'PENDING')
+        self.assertNotIn(cid, self.p.get_run('example')['knowledge_calls'])
+        self.p.execute(command('observe', dict(original, remote_state='RUNNING', outcome='UNKNOWN',
+                                              evidence_state='STAGING', evidence_ref='demo:current')))
+        self.a.feedback('example', 1, 'synthetic')
+        material = self.p.get_run('example')['knowledge_calls'][cid]['request']['body']['material']
+        self.assertEqual(material['claimed_outcome'], 'UNKNOWN')
+
+    def check_feedback_recovery(self, *, during_lookup):
+        original, cid = self.submitted_result()
+        lookup = self.k.get_operation
+        def conflict_during_lookup(*args):
+            self.conflicting_reply(original)
+            return lookup(*args)
+        with patch.object(self.a, '_open', return_value=self.k):
+            if during_lookup:
+                with patch.object(self.k, 'get_operation', side_effect=conflict_during_lookup):
+                    with self.assertRaises(ControlError) as blocked:
+                        self.a.feedback('example', 1, 'frozen')
+            else:
+                with patch.object(self.k, 'execute', side_effect=OSError('before K write')):
+                    with self.assertRaises(OSError):
+                        self.a.feedback('example', 1, 'frozen')
+                self.conflicting_reply(original)
+                with self.assertRaises(ControlError) as blocked:
+                    self.a.resume('example', cid)
+        self.assertEqual(blocked.exception.code, 'PENDING')
+        call = self.p.get_run('example')['knowledge_calls'][cid]
+        self.assertEqual(call['state'], 'PENDING')
+        with self.assertRaises(fixtures.KnowledgeError) as missing:
+            lookup(call['request']['scope'], 'complete_use', cid)
+        self.assertEqual(missing.exception.code, 'NOT_FOUND')
+        self.p.execute(command('observe', dict(original, evidence_ref='demo:verified-later')))
+        reopened = KnowledgeAdapter(fixtures.open_store(self.root/'production'), self.config)
+        first = reopened.resume('example', cid)
+        saved = self.p.get_run('example')['knowledge_calls'][cid]
+        self.assertEqual(saved['state'], 'COMMITTED')
+        self.assertEqual(saved['request'], call['request'])
+        self.assertEqual(json.loads(saved['request']['body']['material']['text'])['observation'], original)
+        self.assertEqual(reopened.feedback('example', 1, 'frozen')['receipt'], first['receipt'])
+
+    def test_feedback_rechecks_after_original_receipt_lookup(self):
+        self.check_feedback_recovery(during_lookup=True)
+
+    def test_feedback_resume_rechecks_before_retrying_missing_write(self):
+        self.check_feedback_recovery(during_lookup=False)
+
+    def test_pending_success_cannot_follow_replacement_by_running_observation(self):
+        original, cid = self.submitted_result(exited=False)
+        with patch.object(self.a, '_open', return_value=self.k), patch.object(
+                self.k, 'execute', side_effect=OSError('before K write')):
+            with self.assertRaises(OSError):
+                self.a.feedback('example', 1, 'initial')
+        pending = self.p.get_run('example')['knowledge_calls'][cid]
+        self.assertEqual(pending['request']['body']['material']['claimed_outcome'], 'SUCCEEDED')
+        running = dict(original, remote_state='RUNNING', outcome='UNKNOWN', evidence_state='STAGING',
+                       evidence_ref='demo:running')
+        self.p.execute(command('observe', running))
+        with self.assertRaises(ControlError) as blocked:
+            self.a.resume('example', cid)
+        self.assertEqual(blocked.exception.code, 'PENDING')
+        self.assertEqual(self.p.get_run('example')['knowledge_calls'][cid], pending)
+        self.p.execute(command('observe', dict(original, exited=True, evidence_ref='demo:confirmed')))
+        self.a.resume('example', cid)
+        saved = self.p.get_run('example')['knowledge_calls'][cid]
+        self.assertEqual(saved['state'], 'COMMITTED')
+        self.assertEqual(saved['request'], pending['request'])
+
+    def test_committed_feedback_with_lost_reply_can_be_acknowledged_during_conflict(self):
+        original, cid = self.submitted_result()
+        execute = self.k.execute
+        def lost(raw):
+            execute(raw)
+            raise OSError('after K write')
+        with patch.object(self.a, '_open', return_value=self.k):
+            with patch.object(self.k, 'execute', side_effect=lost):
+                with self.assertRaises(OSError):
+                    self.a.feedback('example', 1, 'frozen')
+            self.conflicting_reply(original)
+            with patch.object(self.k, 'execute', side_effect=AssertionError('duplicate K write')):
+                self.a.resume('example', cid)
+        call = self.p.get_run('example')['knowledge_calls'][cid]
+        self.assertEqual(call['state'], 'COMMITTED')
+        self.assertEqual(call['receipt'], self.k.get_operation(call['request']['scope'], 'complete_use', cid)['receipt'])
+        self.assertEqual(self.p.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+
     def test_new_feedback_waits_for_rechecked_exit_but_old_receipt_remains(self):
         self.a.adopt('example', self.context)
         self.submit()

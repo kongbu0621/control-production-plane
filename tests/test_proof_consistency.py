@@ -270,6 +270,50 @@ class ProofConsistencyTests(unittest.TestCase):
         self.assertEqual(result['run']['attempt']['observation']['evidence_ref'], 'cli:' + actions[2])
         self.assertEqual(result['next_step'], 'REVIEW_OBSERVED_RESULT')
 
+    def test_terminal_outcome_conflict_requires_recheck_before_revision(self):
+        self.failed_submit()
+        first = self.fixture.observation()
+        self.store.execute(core.command('observe', first))
+        action = self.fixture.queue('query')
+        other = self.fixture.observation('CANCELLED')
+        self.store.perform(action, self.fixture.spec['binding'], lambda p:
+                           dict(response=dict(observation=other), call_closed=True))
+        with self.assertRaises(ControlError) as conflict:
+            self.store.execute(core.command('observe', other))
+        self.assertEqual(conflict.exception.code, 'CONFLICT')
+        revise = core.command('revise', dict(run_id='example', expected_revision=1, plan=self.fixture.spec['plan']))
+        with self.assertRaises(ControlError) as held:
+            self.store.execute(revise)
+        self.assertEqual(held.exception.code, 'PENDING')
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.assertEqual(self.store.get_run('example')['attempt']['observation'], first)
+        # Both observations prove exit. The disputed outcome is needed for
+        # revision, but another run does not consume that result.
+        separate = core.sample('separate')
+        self.store.execute(core.command('create', separate))
+        self.store.perform(self.fixture.queue('prepare', 'separate'), separate['binding'], core.ready)
+        self.store.execute(core.command('observe', dict(first, evidence_ref='demo:confirmed')))
+        self.store.execute(revise)
+        self.assertEqual(self.store.get_run('example')['revision'], 2)
+        self.assertEqual(self.store.get_action(action)['response']['observation'], other)
+
+    def test_delayed_exit_cannot_cover_later_conflicting_terminal_response(self):
+        self.failed_submit()
+        actions = [self.fixture.queue('query') for _ in range(2)]
+        for action in actions:
+            self.store.execute(core.command('dispatch', dict(action_id=action, observed_binding=self.fixture.spec['binding'])))
+        for action, outcome in zip(reversed(actions), ['CANCELLED', 'FAILED']):
+            observed = dict(self.fixture.observation(outcome), evidence_ref='cli:' + action)
+            response = dict(observation=observed, call_id=action, response_sha256='b' * 64)
+            self.store.execute(core.command('respond', dict(action_id=action, response=response, call_closed=True)))
+        with self.assertRaises(ControlError) as rejected:
+            self.store.execute(core.command('observe', observed))
+        self.assertEqual(rejected.exception.code, 'CONFLICT')
+        self.assertIsNone(self.store.get_run('example')['attempt']['observation'])
+        newer = self.store.get_action(actions[1])['response']['observation']
+        self.store.execute(core.command('observe', newer))
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
+
     def test_recorded_exit_and_newer_running_reply_require_a_fresh_exit(self):
         self.failed_submit()
         self.store.execute(core.command('observe', self.fixture.observation()))

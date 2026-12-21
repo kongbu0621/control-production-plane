@@ -849,6 +849,48 @@ class AdapterTests(unittest.TestCase):
         archived=self.artifacts.archive('example',evidence)
         return evidence,archived
 
+    def check_terminal_disagreement(self, **changes):
+        _, archived = self.sealed()
+        original = self.status
+        def read(name):
+            self.artifacts.read('example', artifact_id=archived['artifact_id'], version_id=archived['version_id'],
+                                output=self.root/name)
+        def conflict():
+            self.status = dict(original, **changes)
+            action = self.queue('query')
+            with self.assertRaises(ControlError) as error:
+                self.adapter.perform(action)
+            self.assertEqual(error.exception.code, 'CONFLICT')
+            self.assertTrue(self.store.get_action(action)['call_closed'])
+            self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+            self.status = original
+        conflict()
+        with self.assertRaises(ControlError):
+            read('held')
+        self.assertNotIn('candidate', self.store.get_run('example')['attempt'])
+        self.perform('query')
+        read('verified')
+        candidate = self.store.get_run('example')['attempt']['candidate']
+        decision = command('decide', dict(run_id='example', attempt_id=candidate['attempt_id'],
+            candidate_digest=model.digest(candidate), actor='demo:reviewer', decision='ACCEPT', reason='Synthetic review',
+            checks=[dict(condition=c, passed=True, evidence_ref='demo:review') for c in self.spec['goal']['acceptance']]))
+        conflict()
+        with self.assertRaises(ControlError) as pending:
+            self.store.execute(decision)
+        self.assertEqual(pending.exception.code, 'PENDING')
+        self.assertNotIn('decision', self.store.get_run('example')['attempt'])
+        self.perform('query')
+        saved = self.store.execute(decision)
+        conflict()
+        self.assertEqual(self.store.execute(decision)['receipt'], saved['receipt'])
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_later_failed_job_blocks_new_candidate_and_acceptance(self):
+        self.check_terminal_disagreement(outcome='FAILED', evidence='STAGING', seal_refs=[])
+
+    def test_later_unsealed_response_cannot_authorize_acceptance(self):
+        self.check_terminal_disagreement(evidence='STAGING', seal_refs=[])
+
     def test_success_requires_recheck_if_a_later_query_reports_running(self):
         _, archived = self.sealed()
         success = self.status

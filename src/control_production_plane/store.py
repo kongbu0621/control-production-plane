@@ -576,7 +576,7 @@ class ControlStore:
             m.require(not [a for a in self._pending(db, state["run_id"]) if a["kind"] != "query"], "Original call is not closed", "PENDING")
             for other_id, document in db.execute("SELECT run_id,document FROM runs WHERE run_id!=?", (state["run_id"],)):
                 other = json.loads(document)
-                m.require(self._current_exit(db, other) or self._stopped_binding(other)
+                m.require(self._current_exit(db, other, require_result=False) or self._stopped_binding(other)
                           or (not other["attempt"]["submission_recorded"]
                               and self._execution_history(db, other) != "UNRESOLVED"),
                           "Another run has an unresolved execution", "PENDING")
@@ -708,11 +708,17 @@ class ControlStore:
         return None
 
     @classmethod
-    def _current_exit(cls, db, state, *, incoming=None):
-        """A later running reply can survive a failed/conflicting observe."""
+    def _current_exit(cls, db, state, *, require_result=True):
+        observed = state['attempt']['observation']
+        return bool(observed and observed['exited']
+                    and cls._current_terminal(db, state, require_result=require_result))
+
+    @classmethod
+    def _current_terminal(cls, db, state, *, incoming=None, require_result=True):
+        """Check replies retained before a failed or interrupted observe."""
         retained = state['attempt']['observation']
         observed = incoming if incoming is not None else retained
-        if not observed or not observed['exited']:
+        if not observed or observed['remote_state'] != 'TERMINAL':
             return False
         # Compare adapter observations by dispatch, including a delayed
         # reconciliation. An explicit operator observation has its own event.
@@ -724,11 +730,13 @@ class ControlStore:
         replacing = incoming is not None and retained and retained['exited']
         previous = cls._observation_source(db, retained) if replacing else None
         rows = db.execute("""SELECT e.operation, json_extract(e.body,'$.action_id'),
-                    json_extract(a.document,'$.response.observation.remote_state')
+                    json_extract(a.document,'$.response.observation.remote_state'),
+                    json_extract(a.document,'$.response.observation.outcome'),
+                    json_extract(a.document,'$.response.observation.evidence_state')
                 FROM events e LEFT JOIN actions a ON a.action_id=json_extract(e.body,'$.action_id')
                 WHERE e.run_id=? AND e.operation IN ('dispatch','observe') ORDER BY e.seq DESC""",
                 (state['run_id'],))
-        for operation, dispatched, remote in rows:
+        for operation, dispatched, remote, outcome, evidence in rows:
             if operation == 'observe':
                 if source is None:
                     return True
@@ -738,6 +746,12 @@ class ControlStore:
                 return True
             elif remote == 'RUNNING' or dispatched == previous:
                 return False
+            elif require_result and remote == 'TERMINAL':
+                # Agreement on exit does not settle a disputed business
+                # outcome or confirm that a successful result is still sealed.
+                if outcome != observed['outcome'] or (observed['outcome'] == 'SUCCEEDED'
+                        and observed['evidence_state'] == 'SEALED' and evidence != 'SEALED'):
+                    return False
         return False
 
     @classmethod
@@ -963,8 +977,10 @@ class ControlStore:
             m.require(body["exited"] and body["remote_state"] == old["remote_state"]
                       and (old["outcome"] == "UNKNOWN" or body["outcome"] == old["outcome"]),
                       "Observation conflicts with retained terminal result", "CONFLICT")
+            if old["outcome"] == "SUCCEEDED" and old["evidence_state"] == "SEALED":
+                m.require(body["evidence_state"] == "SEALED", "Observation contradicts retained seal", "CONFLICT")
         if body["exited"]:
-            m.require(self._current_exit(db, state, incoming=body), "Exit conflicts with a later observation", "CONFLICT")
+            m.require(self._current_terminal(db, state, incoming=body), "Exit conflicts with a later observation", "CONFLICT")
         attempt["observation"] = body
         self._save(db, state)
         return {"run_id": body["run_id"], "attempt_id": body["attempt_id"]}
@@ -1033,7 +1049,9 @@ class ControlStore:
         m.require(body["decision"] != "ACCEPT" or all(c["passed"] for c in checks), "Unmet acceptance condition", "NOT_READY")
         m.require(attempt.get("decision") is None or attempt["decision"] == body, "Decision already retained", "CONFLICT")
         if body["decision"] == "ACCEPT" and attempt.get("decision") is None:
-            m.require(self._current_exit(db, state), "Recheck the original task before acceptance", "PENDING")
+            observed = attempt["observation"]
+            m.require(self._current_exit(db, state) and observed["outcome"] == "SUCCEEDED"
+                      and observed["evidence_state"] == "SEALED", "Recheck the original task before acceptance", "PENDING")
         attempt["decision"] = body
         self._save(db, state)
         return {"run_id": state["run_id"], "decision": body["decision"], "candidate_digest": body["candidate_digest"]}
