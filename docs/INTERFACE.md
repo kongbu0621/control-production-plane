@@ -29,7 +29,7 @@ store = initialize("/absolute/private/new-control-store")
 | `store.get_action(action_id)` | 返回动作的原参数、下发边界、响应和调用闭合状态 |
 | `store.get_candidate(candidate_id)` | 读取本地学习候选及其来源、发送与准入状态 |
 | `store.events(run_id, *, after=0, limit=10)` | 按全库事件序号分页；每页最多 10 条，下一页用上一页最后一个序号 |
-| `store.recover(run_id)` | 一致读取运行、未闭合调用、待发动作和接续建议；不发出外部调用 |
+| `store.recover(run_id)` | 一致读取运行、未闭合调用、待发动作、存在冲突的旧修订和接续建议。不会发出外部调用 |
 | `store.executor()` | 上下文管理器，取得本控制存储的执行互斥；不持有长期 SQLite 写事务 |
 | `store.perform(action_id, observed_binding, invoke, *, preflight=None, knowledge=None)` | 持久记录下发边界后调用受信适配器一次，再记录响应；不自动重发 |
 
@@ -101,7 +101,7 @@ store = initialize("/absolute/private/new-control-store")
 
 ## 候选、使用记录与决定
 
-`candidate.source` 是公共归档读回的 `lh-artifact-source-v1`，包含 producer、operation_id、request_digest、status_sha256、seal_id、seal_sha256 和 workspace。核心核对它与当前尝试及计划的对应关系；`ArtifactAdapter.read` 还读取真实文件，核对归档回执的准确版本和文件摘要、原任务及认证 seal、前后内容、补丁与固定验证结果。status_sha256 指归档保留的状态快照；后续认证查询可能产生不同的观察摘要，两者不互相覆盖。旧记录的摘要核对及回执接续见[适配器说明](ADAPTERS.md)。核心接受受信操作者的明确记录，不把该接口当作防止同一用户伪造证据的鉴权系统。
+`candidate.source` 是公共归档读回的 `lh-artifact-source-v1`，包含 producer、operation_id、request_digest、status_sha256、seal_id、seal_sha256 和 workspace。归档读回还须确认 `outcome=SUCCEEDED`。核心兼容早期省略 outcome 的手工记录，拒绝明确矛盾的结果或带核对轮次身份的来源。核心核对它与当前尝试及计划的对应关系；`ArtifactAdapter.read` 还读取真实文件，核对归档回执的准确版本和文件摘要、原任务及认证 seal、前后内容、补丁与固定验证结果。status_sha256 指归档保留的状态快照；后续认证查询可能产生不同的观察摘要，两者不互相覆盖。旧记录的摘要核对及回执接续见[适配器说明](ADAPTERS.md)。核心接受受信操作者的明确记录，不把该接口当作防止同一用户伪造证据的鉴权系统。
 
 候选要求观察为已退出、成功且已封存。当前适配器只接纳可无歧义核对 Git porcelain 的 ASCII 路径（字母、数字、`_./-`）；额外源码变更、补丁变化或内容不等于计划均拒绝。`receipt_sha256` 是实际核对过的 source、文件清单、消费后内容摘要和补丁摘要组成对象的规范化 SHA-256。
 
@@ -113,7 +113,27 @@ store = initialize("/absolute/private/new-control-store")
 
 `confirm_not_accepted` 的 body 恰含 `action_id`、`operation_id`、`request_digest`、`evidence_ref`。它用于真实提交调用已退出、双流完整且返回错误之后，由受信操作者另行核实原执行端确实未接纳任务的接续。证明必须绑定原部署、主体、任务及请求；错误码、超时或一次 NOT_FOUND 都不能单独成为证明，核心不会自动生成这种结论。当前仅接受已闭合提交的 `{remote_error}` 错误响应，或适配器附有 `call_id` 与 `response_sha256` 的同类响应。
 
-该操作保留原 RESPONDED 动作、错误响应和已消耗调用额度，另附 `non_acceptance` 证明；只释放未被实际接纳的业务尝试预留。原尝试和 operation ID 不变，后续显式排队一个新提交动作，重新核对准备、授权、预算与取消状态。其他调用未闭合、请求错位、曾观察到运行/终态或证据封存时拒绝；已保存响应中的观察同样参与检查，即使进程在 respond 后、observe 落账前退出，或后来又查询到 NOT_FOUND，也不能忽略已返回的执行事实；证明与额度释放在同一事务中保存。同一证明重放不重复释放，也不清除后来提交；不同证明不能覆盖原证明。这不同于证明进程/传输从未启动的 `not_started`。
+错误响应带 `call_id` 时，它必须等于原提交的 `action_id`。该操作保留原 RESPONDED 动作、错误响应和已消耗调用额度，另附 `non_acceptance` 证明，只释放未被实际接纳的业务尝试预留。其他调用未闭合、请求错位、曾观察到运行、终态或证据封存时拒绝。已保存响应中的观察同样参与检查，即使进程在 respond 后、observe 落账前退出，或后来又查询到 NOT_FOUND，也不能忽略已返回的执行事实。证明与额度释放在同一事务中保存。同一证明重放不重复释放，也不清除后来提交。不同证明不能覆盖原证明。
+
+原尝试和 operation ID 不变。后续显式排队新提交，重新核对准备、授权、预算与取消状态。新提交下发时清空上次提交的当前 `NOT_FOUND` 观察，原动作、事件和回执仍可查询。释放预留后若有迟到的执行证据，准备和提交在排队与下发时都会再次检查，修订也受限。具体接续见[适配器说明](ADAPTERS.md#中断与失败接续)。
+
+即使任务 ID 和请求摘要相同，每次实际下发提交也会划分新的观察范围。先下发的查询只能补记到原动作，不能作为后一次提交的当前观察。升级前已错误写入的旧终态保留在原记录中，不能据此确认新提交已退出。用后一次提交下发后的新查询核实，结果可以与旧终态不同。
+
+同一尝试的适配器回执按动作下发顺序核对。若较晚下发的调用报告 `RUNNING`，即使 `observe` 与旧终态冲突而未写入，也须重新核实原任务退出。迟到的早期查询回执不能解除占用，也不能覆盖更新的退出证明。核实前，旧退出结论不能用于其他运行的准备或提交、修订计划、登记成果候选、新增 `ACCEPT` 或完成本次知识使用反馈。已有决定和反馈回执保留，独立维护停止证明仍按下述范围生效。
+
+当较晚的回执仍为 `TERMINAL`，却缺少明确的 `exited=true` 时，即使业务结果相同，也要暂停依赖旧退出证明的操作。只有 JSON 布尔值 `true` 表示确认退出。核实当前尝试时，重新查询原任务并记录有效退出观察。旧修订的迟到反馈按[知识接入边界](KNOWLEDGE.md#中断与边界)核对。
+
+若计划修订后才补到冲突回执，`recover` 额外返回 `historical_conflicts`，按修订顺序列出 `revision`、`attempt_id`、`operation_id`、`reason`、`blocks_other_runs` 和 `query_allowed`。有冲突时，同一运行暂停继续修订及新准备、提交的排队和下发。已排队动作在下发事务中复核，拒绝时不扣额度。当前任务的查询、取消不受影响。核对旧任务时，逐项查看此列表，当前任务的 `next_step` 不能代替旧任务的处理结果。
+
+| reason | 处理 |
+|---|---|
+| `EXIT_UNCONFIRMED` | 原任务可能还在运行。其他运行的准备、提交也暂停下发，已有匹配的独立维护停止证明时除外。 |
+| `RESULT_CONFLICT` | 进程已退出，原结果或封存结论有争议。其他运行仍可下发。 |
+| `UNEXPECTED_EXECUTION` | 原记录按未执行处理，后来却确认该任务曾执行并退出。保留原证明与额度，核对矛盾事实，不自动恢复同一运行的业务。 |
+
+当 `query_allowed` 为真时，可用该条目的原 `attempt_id` 显式排队 `query`。这只表示历史任务可作为查询目标，仍受本运行的总查询额度和动作上限约束。下发前再次核对冲突和原任务 ID。不能对旧尝试新发准备、提交或取消。具体步骤见[适配器说明](ADAPTERS.md#中断与失败接续)。
+
+若较晚下发的调用同样报告终态，但业务结果相反，或原成功结果已封存而新回执未确认封存，保留原观察和各次回执。`recover` 提示查询原任务，待取得与原结论一致的新证明后才可依赖该结果修订、登记候选、写入新的 `ACCEPT` 或发送反馈。两次均确认进程退出时，结果分歧本身不占用其他任务的执行位置。新增 `ACCEPT` 还须核对当前成功、退出和封存状态。
 
 `confirm_stopped` 用于原执行窗口已结束、公共状态仍有缺口的 `workspace.edit`。body 恰含 `run_id`、`attempt_id`、`operation_id`、`request_digest`、`binding_digest`、`evidence_ref`、`future_start_blocked`、`tree_exited`、`writers_stopped`、`effect_scope`。binding_digest 是本运行 binding 的规范化摘要；三个退出字段必须为 true，effect_scope 必须为 TASK_OWNED_COPY。受信维护者须核实原部署、请求、下发单位和进程树身份，原启动能力已被封锁，全部写入者已停止，副作用仅在原任务独立副本；单个 PID 不存在、控制器退出或错误码本身不足以证明。所有原调用必须已闭合。
 
@@ -188,6 +208,8 @@ proposal 恰含 `kind content conditions context gaps material_ids`。kind 为 1
 `delivery_record` 包含 `schema=production-learning-delivery-v1`、knowledge_store_id、scope、proposal、source_sha256、requests 和 receipts。requests/receipts 分别以 publish_material、propose 为键；每个成功回执保存 K 完整身份、请求指纹及结果。RECEIVED 需要两个回执，部分完成保留 PENDING。返回值包含 candidate_id、delivery、admission 和 receipts；K 的 candidate_id/candidate_sha256 在 propose 回执中。
 
 适配器使用两个本地命令（均需原执行租约）：`learning_intent` 的 body 为 candidate_id、knowledge_store_id、scope、proposal；`learning_ack` 为 candidate_id、operation、receipt。它们与 P 事件和本地回执同事务提交，应由适配器构造。直接写入的回执仍处于受信本地调用边界内，不是外部身份认证。`recover` 继续报告生产与知识采用调用；学习投递用原 candidate_id 经 show-learning/resume-learning 接续。
+
+首次保存投递意图前，P 按原尝试核对执行回执。发布材料或登记提案前，若 K 查不到该步的原回执，P 会重新核对投递记录、原修订的执行状态与材料声明的结果。原终态存在冲突或原尝试已不支持材料中明确的结果时，返回 `PENDING`。首次检查未通过时不创建投递意图。已有请求和回执保持，K 已提交的步骤仍可补记回执。处理方式见[学习候选投递](KNOWLEDGE.md#投递明确的学习候选)。
 
 材料保留首次投递时的原尝试观察，晚到的取消、修订或结果不会重写它。候选说明和 evidence_refs 是调用方声明；artifact_versions 需与原尝试已记录成果匹配，但本适配器不重新下载成果原件。额外 K 材料由 propose 核对，缺失时保留已完成发布及待决提案。投递不调用 review/start_use，不修改生产状态或业务预算。投递字段自 `0.1.0a5` 引入；超过 128 字符的作用域需使用 `0.1.0a6` 或兼容后续版本，不回退不支持这些记录的旧写入者。
 

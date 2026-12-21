@@ -154,6 +154,17 @@ def validate_receipt_capacity(state):
             raise m.ControlError("LIMIT", "No capacity for pending K receipts and cancellation") from exc
 
 
+def _require_current_feedback(store, db, state, original, *, claimed=None):
+    observed = original["attempt"]["observation"]
+    if claimed not in (None, "UNKNOWN"):
+        m.require(observed and observed["outcome"] == claimed,
+                  "Pending feedback disagrees with the original attempt", "PENDING")
+    if observed and observed["remote_state"] == "TERMINAL":
+        historical = original["revision"] != state["revision"]
+        m.require(store._current_terminal(db, original, historical=historical),
+                  "Recheck the original task before new feedback", "PENDING")
+
+
 def record_intent(store, db, body):
     m.fields(body, "run_id revision knowledge_store_id request notes")
     m.identity(body["knowledge_store_id"])
@@ -193,6 +204,7 @@ def record_intent(store, db, body):
         context_value(value["context"])
         state["attempt"]["knowledge_use"] = cid
     else:
+        _require_current_feedback(store, db, state, original)
         use = calls.get(key(store.identity["store_id"], original, "start_use"))
         m.require(use is not None and use["state"] == "COMMITTED" and use["knowledge_store_id"] == body["knowledge_store_id"]
                   and use["request"]["scope"] == req["scope"], "Original committed knowledge use required", "NOT_READY")
@@ -379,25 +391,33 @@ class KnowledgeAdapter:
             # Re-read after it, before considering any new K write. A later
             # cancellation can still race with the K call; P submission keeps
             # its own transactional cancellation barrier.
-            current = self.store.get_run(run_id)
-            m.require(current.get("knowledge_calls", {}).get(call_id) == call,
-                      "Original K call changed during lookup; inspect it again", "CONFLICT")
-            state = current
             # A lost K store must never silently recreate a committed call.
             m.require(call["state"] != "COMMITTED", "Committed K receipt is missing", "IDENTITY_CONFLICT")
-            def require_current_attempt(current):
-                if req["operation"] == "start_use":
-                    m.require(call["attempt_id"] == current["attempt"]["attempt_id"] and not current["cancel"]
-                              and not current["attempt"]["submission_recorded"] and not current["attempt"].get("maintenance_stop"),
-                              "No new adoption for replaced or stopped work", "NOT_READY")
-            require_current_attempt(state)
+            state = self._pending_write(run_id, call)
             if "receipt_capacity_version" not in call:
                 body = dict(run_id=run_id, revision=call["revision"], knowledge_store_id=call["knowledge_store_id"],
                             request=req, notes=call["notes"])
                 self.store.execute(self._command("knowledge_intent", body, "receipt-capacity-v1"), lease=lease)
-                state = self.store.get_run(run_id)
-                require_current_attempt(state)
+                state = self._pending_write(run_id, dict(call, receipt_capacity_version=1))
             validate_receipt_capacity(state)
             receipt = k.execute(encoded(req))["receipt"]
         body = dict(run_id=run_id, call_id=call_id, receipt=receipt)
         return self.store.execute(self._command("knowledge_ack", body, "ack"))
+
+    def _pending_write(self, run_id, call):
+        # Compare the intent, attempt and reply history in one P snapshot.
+        # Release it before external K I/O, including on legacy reservation.
+        with self.store._reading() as db:
+            db.execute("BEGIN")
+            current = self.store._load(db, run_id)
+            m.require(current.get("knowledge_calls", {}).get(call["call_id"]) == call,
+                      "Original K call changed during lookup; inspect it again", "CONFLICT")
+            if call["request"]["operation"] == "start_use":
+                m.require(call["attempt_id"] == current["attempt"]["attempt_id"] and not current["cancel"]
+                          and not current["attempt"]["submission_recorded"] and not current["attempt"].get("maintenance_stop"),
+                          "No new adoption for replaced or stopped work", "NOT_READY")
+            else:
+                original = historical(self.store, db, current, call["revision"])
+                claimed = call["request"]["body"]["material"]["claimed_outcome"]
+                _require_current_feedback(self.store, db, current, original, claimed=claimed)
+            return current

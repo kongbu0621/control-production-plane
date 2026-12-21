@@ -12,7 +12,7 @@ import subprocess
 import time
 import uuid
 
-from .model import CallNotStarted, ControlError, canonical, identity, require
+from .model import CallNotStarted, ControlError, canonical, identity, require, sha as check_sha, uuid4
 
 
 def sha(raw):
@@ -124,16 +124,67 @@ class CliCalls:
         publish(directory/'not-started.json', canonical(dict(error=reason, call_id=call_id)))
         raise CallNotStarted("cli:" + call_id)
 
+    def proved_not_started(self, call_id):
+        """Only the original pre-spawn failure can release a call for retry."""
+        identity(call_id)
+        require('/' not in call_id and ':' not in call_id, "Invalid call ID")
+        directory = self.root/call_id
+        try:
+            raw = retained(directory/'not-started.json')
+        except FileNotFoundError:
+            return False
+        private_directory(directory, create=False)
+        proof = response_json(raw)
+        intent = response_json(retained(directory/'intent.json'))
+        require(set(proof) == {'call_id', 'error'} and proof['call_id'] == call_id == intent.get('call_id')
+                and type(proof['error']) is str and proof['error'].strip(),
+                "Invalid CLI no-start proof", "IDENTITY_CONFLICT")
+        # All these artifacts are published only after successful spawn.
+        # A broken link or an unreadable entry is not proof of absence either.
+        for name in ('process.json', 'stdout', 'stderr', 'result.json', 'endpoint.json', 'exit-observed.json'):
+            try:
+                (directory/name).lstat()
+            except FileNotFoundError:
+                continue
+            raise ControlError("IDENTITY_CONFLICT", "CLI no-start proof contradicts retained execution")
+        return True
+
+    def result(self, call_id):
+        """Read a typed exit record bound to this specific invocation."""
+        require(not self.proved_not_started(call_id), "CLI did not start", "PENDING")
+        directory = private_directory(self.root/call_id, create=False)
+        result = response_json(retained(directory/'result.json'))
+        require(result.get('call_id') == call_id, "CLI result belongs to another call", "IDENTITY_CONFLICT")
+        require(type(result.get('call_closed')) is bool and type(result.get('exit_code')) is int
+                and 'reason' in result and result['reason'] in (None, 'TIMEOUT', 'OUTPUT_LIMIT')
+                and type(result.get('files')) is dict and set(result['files']) == {'stdout', 'stderr'},
+                "Invalid CLI result", "STORE_INVALID")
+        for record in result['files'].values():
+            require(type(record) is dict and set(record) == {'size', 'sha256'}
+                    and type(record['size']) is int and record['size'] >= 0,
+                    "Invalid CLI stream record", "STORE_INVALID")
+            check_sha(record['sha256'])
+        return result
+
     def stopped(self, call_id):
         """Confirm no old CLI is running; this does not invent output/EOF proof."""
         directory = self.root/call_id
-        if (directory/'not-started.json').exists():
+        if self.proved_not_started(call_id):
             return True
-        if (directory/'result.json').exists() and response_json(retained(directory/'result.json')).get('call_closed') is True:
+        if (directory/'result.json').exists() and self.result(call_id)['call_closed']:
             return True
         if not (directory/'process.json').exists():
             return False  # Death between spawn and process identity publication.
         process = response_json(retained(directory/'process.json'))
+        # Linux reports start ticks as decimal text. A type change must not
+        # look like PID reuse, nor a malformed boot ID like a machine restart.
+        ticks = process.get('start_ticks')
+        require(process.get('call_id', call_id) == call_id and type(process.get('pid')) is int
+                and process['pid'] > 0 and 'start_ticks' in process
+                and (ticks is None or (type(ticks) is str and ticks.isascii() and ticks.isdecimal()
+                                       and (ticks == '0' or not ticks.startswith('0')))),
+                "Invalid CLI process identity", "STORE_INVALID")
+        uuid4(process.get('boot_id'))
         boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         stopped = boot != process['boot_id']
         if not stopped:
@@ -142,7 +193,7 @@ class CliCalls:
             except FileNotFoundError:
                 stopped = True
             else:
-                stopped = (fields[0] == 'Z' or (process['start_ticks'] is not None and fields[19] != process['start_ticks']))
+                stopped = fields[0] == 'Z' or (ticks is not None and fields[19] != ticks)
         if stopped and not (directory/'exit-observed.json').exists():
             publish(directory/'exit-observed.json', canonical(dict(call_id=call_id, process=process,
                 observed_boot_id=boot, child_stopped=True, output_complete=False)))
@@ -193,7 +244,7 @@ class CliCalls:
                 start = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
             except FileNotFoundError:
                 start = None
-            publish(directory / "process.json", canonical(dict(pid=process.pid, start_ticks=start,
+            publish(directory / "process.json", canonical(dict(call_id=call_id, pid=process.pid, start_ticks=start,
                 boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())))
             for name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
                 os.set_blocking(stream.fileno(), False)
@@ -245,12 +296,13 @@ class CliCalls:
                 process.kill()
                 process.wait(timeout=2)
 
-    def read(self, call_id, name="stdout"):
+    def read(self, call_id, name="stdout", expected=None):
         identity(call_id)
         require('/' not in call_id and ':' not in call_id and name in ("stdout", "stderr"), "Invalid call reference")
-        directory = private_directory(self.root / call_id, create=False)
-        result = response_json(retained(directory / "result.json"))
-        raw = retained(directory / name, self.max_bytes)
+        result = self.result(call_id)
+        require(expected is None or canonical(result) == canonical(expected),
+                "CLI result changed before output read", "IDENTITY_CONFLICT")
+        raw = retained(self.root / call_id / name, self.max_bytes)
         require(dict(size=len(raw), sha256=sha(raw)) == result["files"][name],
                 "Retained CLI output changed", "STORE_INVALID")
         return raw
