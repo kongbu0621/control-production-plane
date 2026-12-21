@@ -18,6 +18,36 @@ class KnowledgeBoundaryTests(unittest.TestCase):
     queue=fixtures.KnowledgeTests.queue
     submit=fixtures.KnowledgeTests.submit
 
+    def test_new_feedback_waits_for_rechecked_exit_but_old_receipt_remains(self):
+        self.a.adopt('example', self.context)
+        self.submit()
+        before = self.p.get_run('example')
+        attempt = before['attempt']
+        exited = dict(run_id='example', attempt_id=attempt['attempt_id'], operation_id=attempt['operation_id'],
+                      request_digest=attempt['prepared_request']['request_digest'], remote_state='TERMINAL',
+                      outcome='SUCCEEDED', exited=True, evidence_state='SEALED', evidence_ref='demo:first')
+        def running():
+            query = self.queue('query')
+            status = dict(exited, remote_state='RUNNING', outcome='UNKNOWN', exited=False,
+                          evidence_state='STAGING', evidence_ref='demo:later')
+            self.p.perform(query, self.spec['binding'], lambda p: dict(response=dict(observation=status), call_closed=True))
+        self.p.execute(command('observe', exited))
+        running()
+        with self.assertRaises(ControlError) as blocked:
+            self.a.feedback('example', 1, 'synthetic')
+        self.assertEqual(blocked.exception.code, 'PENDING')
+        cid = key(self.p.identity['store_id'], before, 'complete_use')
+        self.assertNotIn(cid, self.p.get_run('example')['knowledge_calls'])
+        self.p.execute(command('observe', dict(exited, evidence_ref='demo:verified-again')))
+        first = self.a.feedback('example', 1, 'synthetic')
+        call = self.p.get_run('example')['knowledge_calls'][cid]
+        snapshot = json.loads(call['request']['body']['material']['text'])
+        self.assertEqual(snapshot['observation']['evidence_ref'], 'demo:verified-again')
+        self.assertIsNone(snapshot['decision'])
+        running()
+        self.assertEqual(self.a.feedback('example', 1, 'synthetic')['receipt'], first['receipt'])
+        self.assertEqual(self.p.get_run('example')['knowledge_calls'][cid], call)
+
     def test_invalid_context_rejected_before_intent_then_same_attempt_can_continue(self):
         attempt=self.p.get_run('example')['attempt']['attempt_id']
         bad=dict(self.context, Invalid='locally invalid key')

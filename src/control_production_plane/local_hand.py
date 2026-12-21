@@ -15,6 +15,25 @@ TOOLS = {"prepare": "lh_job_prepare", "submit": "lh_job_submit",
          "query": "lh_job_status", "cancel": "lh_job_cancel"}
 
 
+def _early_cancellation_exit(status):
+    """A status query can prove no launch, or exit of the preflight alone."""
+    phase, proof = status.get("phase"), status.get("exit_proof")
+    if (phase not in ("CANCELLED_BEFORE_START", "CANCELLED_BEFORE_BUSINESS")
+            or status.get("lifecycle") != "TERMINAL" or status.get("outcome") != "CANCELLED"
+            or status.get("cancel_requested") is not True or status.get("business_started") is not False
+            or status.get("evidence") != "STAGING" or status.get("seal_refs") != [] or status.get("outputs") != {}
+            or not isinstance(proof, dict) or not all(proof.get(k) is True for k in
+                ("future_start_blocked", "tree_exited", "effects_checked"))):
+        return False
+    if phase == "CANCELLED_BEFORE_START":
+        # No helper existed. The broker projects its inapplicable fields as null.
+        return (status.get("helper_started") is False and status.get("side_effects") == "NONE"
+                and all(k in proof and proof[k] is None for k in ("writers_stopped", "collectors_stopped", "exit_code")))
+    return (status.get("helper_started") is True and status.get("side_effects") == "UNOBSERVED"
+            and proof.get("writers_stopped") is True and proof.get("collectors_stopped") is True
+            and type(proof.get("exit_code")) is int and proof["exit_code"] == 0)
+
+
 def _job_status(status):
     """Return the job exit fact and, only on sealed success, its trusted seal."""
     # A reconciliation has its own outcome under the same operation and
@@ -226,6 +245,11 @@ class LocalHandAdapter:
                       and value.get("evidence") in ("STAGING", "SEALED", "DURABILITY_UNKNOWN", "FAILED")
                       and type(value.get("phase")) is str, "Invalid task status", "PROTOCOL_ERROR")
             exited, _ = _job_status(value)
+            if action["kind"] == "query" and _early_cancellation_exit(value):
+                # Keep previously confirmed summaries byte-compatible. A new
+                # query can establish exit without replacing an old receipt.
+                previous = (action["response"] or {}).get("observation")
+                exited = previous is None or previous.get("exited") is True
             summary["observation"] = dict(run_id=state["run_id"], attempt_id=action["attempt_id"],
                 operation_id=value["operation_id"], request_digest=value["request_digest"],
                 remote_state="TERMINAL" if value["lifecycle"] == "TERMINAL" else "RUNNING",

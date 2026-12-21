@@ -202,6 +202,95 @@ class ProofConsistencyTests(unittest.TestCase):
         self.assertFalse(current['attempt']['submission_recorded'])
         self.assertEqual(self.store.get_action(action)['response']['observation'], observation)
 
+    def test_released_attempt_exit_cannot_hide_a_later_running_query(self):
+        self.prove(self.failed_submit())
+        separate = core.sample('separate')
+        self.store.execute(core.command('create', separate))
+        waiting = self.fixture.queue('prepare', 'separate')
+        # Queue order is the reverse of dispatch order. Reopening and
+        # replaying the original exit must not make it the latest fact.
+        later = self.fixture.queue('query')
+        first = self.fixture.queue('query')
+        exited = self.fixture.observation()
+        running = self.fixture.observation(remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        def respond(action, observation):
+            self.store.perform(action, separate['binding'], lambda p:
+                dict(response=dict(observation=observation), call_closed=True))
+        respond(first, exited)
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
+        respond(later, running)
+        self.store = core.open_store(self.fixture.path)
+        self.store.execute(core.command('respond', dict(action_id=first, response=dict(observation=exited),
+                                                       call_closed=True), 'response:' + first))
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        with self.assertRaises(ControlError):
+            self.store.perform(waiting, separate['binding'], core.ready)
+        self.assertEqual(self.store.get_action(waiting)['state'], 'QUEUED')
+        respond(self.fixture.queue('query'), exited)
+        self.store.perform(waiting, separate['binding'], core.ready)
+        self.assertEqual(self.store.get_action(later)['response']['observation'], running)
+        self.assertFalse(self.store.get_run('example')['attempt']['submission_recorded'])
+
+    def test_recovered_old_exit_does_not_supersede_newer_dispatch(self):
+        self.prove(self.failed_submit())
+        first = self.fixture.queue('query')
+        self.store.execute(core.command('dispatch', dict(action_id=first, observed_binding=self.fixture.spec['binding'])))
+        running = self.fixture.observation(remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.store.perform(self.fixture.queue('query'), self.fixture.spec['binding'], lambda p:
+                           dict(response=dict(observation=running), call_closed=True))
+        self.store.execute(core.command('respond', dict(action_id=first,
+            response=dict(observation=self.fixture.observation()), call_closed=True)))
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        current = self.fixture.queue('query')
+        self.store.perform(current, self.fixture.spec['binding'], lambda p:
+                           dict(response=dict(observation=self.fixture.observation()), call_closed=True))
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
+
+    def test_late_exit_cannot_replace_a_newer_exit_before_middle_reply(self):
+        self.failed_submit()
+        actions = [self.fixture.queue('query') for _ in range(3)]
+        for action in actions:
+            self.store.execute(core.command('dispatch', dict(action_id=action, observed_binding=self.fixture.spec['binding'])))
+
+        def answer(index, observation):
+            action = actions[index]
+            value = dict(observation, evidence_ref='cli:' + action)
+            response = dict(observation=value, call_id=action, response_sha256='a' * 64)
+            self.store.execute(core.command('respond', dict(action_id=action, response=response, call_closed=True)))
+            self.store.execute(core.command('observe', value, 'observe:' + action))
+
+        answer(2, self.fixture.observation())
+        for index, status in ((0, self.fixture.observation()),
+                              (1, self.fixture.observation('UNKNOWN', False, 'RUNNING'))):
+            with self.assertRaises(ControlError) as conflict:
+                answer(index, status)
+            self.assertEqual(conflict.exception.code, 'CONFLICT')
+            self.assertEqual(self.store.get_action(actions[index])['state'], 'RESPONDED')
+        result = core.open_store(self.fixture.path).recover('example')
+        self.assertEqual(result['run']['attempt']['observation']['evidence_ref'], 'cli:' + actions[2])
+        self.assertEqual(result['next_step'], 'REVIEW_OBSERVED_RESULT')
+
+    def test_recorded_exit_and_newer_running_reply_require_a_fresh_exit(self):
+        self.failed_submit()
+        self.store.execute(core.command('observe', self.fixture.observation()))
+        spec = core.sample('separate')
+        self.store.execute(core.command('create', spec))
+        waiting = self.fixture.queue('prepare', 'separate')
+        query = self.fixture.queue('query')
+        running = self.fixture.observation(remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.store.perform(query, spec['binding'], lambda p:dict(response=dict(observation=running), call_closed=True))
+        with self.assertRaises(ControlError):
+            self.store.execute(core.command('observe', running))
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        with self.assertRaises(ControlError):
+            self.store.perform(waiting, spec['binding'], core.ready)
+        revise = core.command('revise', dict(run_id='example', expected_revision=1, plan=spec['plan']))
+        with self.assertRaises(ControlError):
+            self.store.execute(revise)
+        self.store.execute(core.command('observe', dict(self.fixture.observation(), evidence_ref='demo:verified-again')))
+        self.store.perform(waiting, spec['binding'], core.ready)
+        self.store.execute(revise)
+
     def test_stopped_attempt_with_later_confirmed_failure_can_revise_without_replaying_it(self):
         self.failed_submit(); self.stop()
         self.store.execute(core.command('observe', self.fixture.observation()))

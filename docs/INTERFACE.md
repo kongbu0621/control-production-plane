@@ -117,6 +117,8 @@ store = initialize("/absolute/private/new-control-store")
 
 原尝试和 operation ID 不变。后续显式排队新提交，重新核对准备、授权、预算与取消状态。新提交下发时清空上次提交的当前 `NOT_FOUND` 观察，原动作、事件和回执仍可查询。释放预留后若有迟到的执行证据，准备和提交在排队与下发时都会再次检查，修订也受限。具体接续见[适配器说明](ADAPTERS.md#中断与失败接续)。
 
+同一尝试的适配器回执按动作下发顺序核对。若较晚下发的调用报告 `RUNNING`，即使 `observe` 与旧终态冲突而未写入，也须重新核实原任务退出。迟到的早期查询回执不能解除占用，也不能覆盖更新的退出证明。核实前，旧退出结论不能用于其他运行的准备或提交、修订计划、登记成果候选、新增 `ACCEPT` 或完成本次知识使用反馈。已有决定和反馈回执保留，独立维护停止证明仍按下述范围生效。
+
 `confirm_stopped` 用于原执行窗口已结束、公共状态仍有缺口的 `workspace.edit`。body 恰含 `run_id`、`attempt_id`、`operation_id`、`request_digest`、`binding_digest`、`evidence_ref`、`future_start_blocked`、`tree_exited`、`writers_stopped`、`effect_scope`。binding_digest 是本运行 binding 的规范化摘要；三个退出字段必须为 true，effect_scope 必须为 TASK_OWNED_COPY。受信维护者须核实原部署、请求、下发单位和进程树身份，原启动能力已被封锁，全部写入者已停止，副作用仅在原任务独立副本；单个 PID 不存在、控制器退出或错误码本身不足以证明。所有原调用必须已闭合。
 
 证明独立存入 maintenance_stop，不改写远端 observation、UNKNOWN、原任务、调用记录或预算，不生成候选或 ACCEPT。它只允许其他明确创建的运行通过此旧运行的执行占用检查；不会重新开放旧任务的准备/提交或退还业务额度。新运行仍需独立的目标、计划、授权、预算和执行检查。重复相同证明幂等，不同证明拒绝覆盖；recover 返回 REVIEW_STOPPED_RESULT_GAPS，继续提示原结果缺口。本版不据此放行任意外部副作用的未知任务。 停止证明与释放原业务预留互斥：confirm_not_accepted 和提交的 not_started 不能撤销它。准备、提交的排队/下发及未知结果修订也直接检查停止证明，兼容旧版本已错误释放 submission_recorded 的记录；不会重放旧任务。后来取得明确退出失败或成功但拒绝候选的观察时，仍可按原修订条件保存旧尝试并创建新尝试。

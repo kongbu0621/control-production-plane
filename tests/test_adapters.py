@@ -255,6 +255,86 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(self.store.get_run('example')['attempt']['observation']['exited'])
         self.assertEqual(self.store.get_run('example')['attempt']['observation']['outcome'],'UNKNOWN')
 
+    def early_cancel_status(self, *, preflight):
+        # These are the two public broker views when cancellation prevents
+        # launch. The preflight helper, if started, has its own exit proof.
+        return dict(operation_id=self.request['operation_id'], request_digest=self.request['request_digest'],
+            lifecycle='TERMINAL', outcome='CANCELLED', evidence='STAGING',
+            phase='CANCELLED_BEFORE_BUSINESS' if preflight else 'CANCELLED_BEFORE_START',
+            event_seq=7 if preflight else 3, cancel_requested=True, business_started=False,
+            helper_started=preflight, side_effects='UNOBSERVED' if preflight else 'NONE',
+            outputs={}, seal_refs=[], exit_proof=dict(future_start_blocked=True, tree_exited=True,
+                effects_checked=True, writers_stopped=True if preflight else None,
+                collectors_stopped=True if preflight else None, exit_code=0 if preflight else None))
+
+    def check_early_cancellation(self, *, preflight):
+        self.perform('prepare')
+        self.status = dict(operation_id=self.request['operation_id'], request_digest=self.request['request_digest'],
+            lifecycle='ACCEPTED', outcome='PENDING', phase='QUEUED', evidence='STAGING', exit_proof=None)
+        self.perform('submit')
+        self.store.execute(command('cancel', dict(run_id='example', reason='Synthetic early cancellation')))
+        self.status = self.early_cancel_status(preflight=preflight)
+        if preflight:
+            self.status.update(phase='PREFLIGHT_COMPLETE', lifecycle='RUNNING', outcome='PENDING')
+        cancel = self.perform('cancel')
+        self.assertFalse(self.store.get_action(cancel)['response']['observation']['exited'])
+        spec = sample('separate')
+        self.store.execute(command('create', spec))
+        waiting = str(uuid.uuid4())
+        self.store.execute(command('queue', dict(run_id='separate', action_id=waiting, kind='prepare',
+            attempt_id=self.store.get_run('separate')['attempt']['attempt_id'])))
+        from test_core import ready
+        with self.assertRaises(ControlError):
+            self.store.perform(waiting, spec['binding'], ready)
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.status = self.early_cancel_status(preflight=preflight)
+        query = self.perform('query')
+        state = self.store.get_run('example')
+        observed = state['attempt']['observation']
+        self.assertTrue(observed['exited'])
+        self.assertEqual(observed['outcome'], 'CANCELLED')
+        self.assertEqual(observed['evidence_state'], 'STAGING')
+        self.assertEqual(observed['evidence_ref'], 'cli:' + query)
+        self.assertEqual(state['counters']['attempts'], 1)
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
+        self.store.perform(waiting, spec['binding'], ready)
+        self.adapter.reconcile(query)
+        self.assertEqual(self.store.get_run('example'), state)
+        with self.assertRaises(ControlError):
+            self.queue('submit')
+        with self.assertRaises(ControlError):
+            self.adapter.download(query, self.root/'no-success')
+        self.assertFalse((self.root/'no-success').exists())
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_cancelled_before_start_requires_separate_exit_query(self):
+        self.check_early_cancellation(preflight=False)
+
+    def test_cancelled_after_preflight_requires_helper_exit_query(self):
+        self.check_early_cancellation(preflight=True)
+
+    def test_early_cancellation_requires_consistent_typed_exit_proof(self):
+        self.perform('prepare')
+        self.perform('submit')
+        action_id = self.queue('query')
+        action = self.store.get_action(action_id)
+        def exited(value):
+            return self.adapter._summary(action, value, dict(call_id=action_id), '4'*64)['observation']['exited']
+        for preflight in (False, True):
+            status = self.early_cancel_status(preflight=preflight)
+            for name, value in (('cancel_requested', 1), ('business_started', 0), ('business_started', True),
+                                ('helper_started', not preflight), ('side_effects', 'CHANGED'),
+                                ('seal_refs', [{}]), ('outputs', {'something': True}), ('evidence', 'SEALED'),
+                                ('outcome', 'FAILED'), ('lifecycle', 'RUNNING'), ('exit_proof', None)):
+                with self.subTest(preflight=preflight, name=name, value=value):
+                    self.assertFalse(exited(dict(status, **{name:value})))
+            for key in status['exit_proof']:
+                for value in (False, 1, 'invalid'):
+                    with self.subTest(preflight=preflight, proof=key, value=value):
+                        self.assertFalse(exited(dict(status, exit_proof=dict(status['exit_proof'], **{key:value}))))
+            with self.subTest(preflight=preflight, valid=True):
+                self.assertTrue(exited(status))
+
     def test_round_result_cannot_close_job_or_become_knowledge_feedback(self):
         from control_production_plane.knowledge import feedback_material
         self.perform('prepare')
@@ -768,6 +848,62 @@ class AdapterTests(unittest.TestCase):
         self.artifacts=ArtifactAdapter(self.store,archive_command,self.root/'archive',self.root/'artifacts')
         archived=self.artifacts.archive('example',evidence)
         return evidence,archived
+
+    def test_success_requires_recheck_if_a_later_query_reports_running(self):
+        _, archived = self.sealed()
+        success = self.status
+        def conflict():
+            del self.status
+            action = self.queue('query')
+            with self.assertRaises(ControlError) as failed:
+                self.adapter.perform(action)
+            self.assertEqual(failed.exception.code, 'CONFLICT')
+            self.assertEqual(self.store.get_action(action)['response']['observation']['remote_state'], 'RUNNING')
+            self.status = success
+        def read(name):
+            self.artifacts.read('example', artifact_id=archived['artifact_id'], version_id=archived['version_id'],
+                                output=self.root/name)
+        conflict()
+        with self.assertRaises(ControlError):
+            read('held-read')
+        self.assertNotIn('candidate', self.store.get_run('example')['attempt'])
+        self.perform('query')
+        read('confirmed-read')
+        candidate = self.store.get_run('example')['attempt']['candidate']
+        decision = command('decide', dict(run_id='example', attempt_id=candidate['attempt_id'],
+            candidate_digest=model.digest(candidate), actor='demo:reviewer', decision='ACCEPT', reason='Synthetic review',
+            checks=[dict(condition=c, passed=True, evidence_ref='demo:review') for c in self.spec['goal']['acceptance']]))
+        conflict()
+        with self.assertRaises(ControlError):
+            self.store.execute(decision)
+        self.assertNotIn('decision', self.store.get_run('example')['attempt'])
+        self.perform('query')
+        saved = self.store.execute(decision)
+        conflict()
+        self.assertEqual(self.store.execute(decision)['receipt'], saved['receipt'])
+        self.assertEqual(self.store.get_run('example')['attempt']['decision']['decision'], 'ACCEPT')
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_earlier_query_exit_recovered_after_running_cannot_become_current(self):
+        self.perform('prepare')
+        self.perform('submit')
+        self.status = dict(operation_id=self.request['operation_id'], request_digest=self.request['request_digest'],
+            lifecycle='TERMINAL', phase='EXITED', outcome='FAILED', evidence='STAGING',
+            exit_proof=dict(future_start_blocked=True, tree_exited=True, writers_stopped=True))
+        old = self.interrupted_action('query')
+        finished = self.status
+        del self.status
+        self.perform('query')
+        before = self.store.get_run('example')
+        count = len(self.requests)
+        with self.assertRaises(ControlError):
+            self.adapter.reconcile(old)
+        self.assertEqual(self.store.get_run('example'), before)
+        self.assertTrue(self.store.get_action(old)['response']['observation']['exited'])
+        self.assertEqual(len(self.requests), count)
+        self.status = finished
+        self.perform('query')
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
 
     def test_actual_ledger_archive_exact_readback_and_explicit_acceptance(self):
         evidence,archived=self.sealed()

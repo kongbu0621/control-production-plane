@@ -193,6 +193,9 @@ def record_intent(store, db, body):
         context_value(value["context"])
         state["attempt"]["knowledge_use"] = cid
     else:
+        observed = original["attempt"]["observation"]
+        if original["revision"] == state["revision"] and observed and observed["exited"]:
+            m.require(store._current_exit(db, state), "Recheck the original task before new feedback", "PENDING")
         use = calls.get(key(store.identity["store_id"], original, "start_use"))
         m.require(use is not None and use["state"] == "COMMITTED" and use["knowledge_store_id"] == body["knowledge_store_id"]
                   and use["request"]["scope"] == req["scope"], "Original committed knowledge use required", "NOT_READY")
