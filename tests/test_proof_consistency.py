@@ -270,6 +270,72 @@ class ProofConsistencyTests(unittest.TestCase):
         self.assertEqual(result['run']['attempt']['observation']['evidence_ref'], 'cli:' + actions[2])
         self.assertEqual(result['next_step'], 'REVIEW_OBSERVED_RESULT')
 
+    def test_terminal_without_exit_cannot_release_other_prepare_or_submit(self):
+        separate = core.sample('separate')
+        self.store.execute(core.command('create', separate))
+        self.store.perform(self.fixture.queue('prepare', 'separate'), separate['binding'], core.ready)
+        submit = self.fixture.queue('submit', 'separate')
+        prepare = self.fixture.queue('prepare', 'separate')
+        self.failed_submit()
+        first = self.fixture.observation()
+        self.store.execute(core.command('observe', first))
+        query = self.fixture.queue('query')
+        later = dict(first, exited=False, evidence_ref='demo:no-exit')
+        self.store.perform(query, separate['binding'], lambda p:
+                           dict(response=dict(observation=later), call_closed=True))
+        reopened = core.open_store(self.fixture.path)
+        calls = []
+        for action in (prepare, submit):
+            with self.assertRaises(ControlError) as blocked:
+                reopened.perform(action, separate['binding'], lambda p:
+                                 (calls.append(p) or dict(response={}, call_closed=True)))
+            self.assertEqual(blocked.exception.code, 'PENDING')
+            self.assertEqual(reopened.get_action(action)['state'], 'QUEUED')
+        self.assertEqual(calls, [])
+        reopened.execute(core.command('observe', dict(first, evidence_ref='demo:confirmed')))
+        reopened.perform(submit, separate['binding'], lambda p:
+                         (calls.append(p) or dict(response={'accepted': True}, call_closed=True)))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(reopened.get_action(query)['response']['observation'], later)
+
+    def test_terminal_exit_recheck_requires_boolean_true(self):
+        self.failed_submit()
+        first = self.fixture.observation()
+        revise = core.command('revise', dict(run_id='example', expected_revision=1, plan=self.fixture.spec['plan']))
+        for value in (1, 0, 'true', None, False, 'missing'):
+            self.store.execute(core.command('observe', first))
+            query = self.fixture.queue('query')
+            later = dict(first, exited=value)
+            if value == 'missing':
+                del later['exited']
+            self.store.perform(query, self.fixture.spec['binding'], lambda p:
+                               dict(response=dict(observation=later), call_closed=True))
+            with self.assertRaises(ControlError) as blocked:
+                self.store.execute(revise)
+            self.assertEqual(blocked.exception.code, 'PENDING')
+            self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.store.execute(core.command('observe', dict(first, evidence_ref='demo:verified')))
+        self.store.execute(revise)
+        self.assertEqual(self.store.get_run('example')['revision'], 2)
+
+    def test_delayed_exit_cannot_cover_newer_unconfirmed_exit(self):
+        self.failed_submit()
+        first = self.fixture.queue('query')
+        binding = self.fixture.spec['binding']
+        self.store.execute(core.command('dispatch', dict(action_id=first, observed_binding=binding)))
+        later = self.fixture.observation(exited=False)
+        self.store.perform(self.fixture.queue('query'), binding, lambda p:
+                           dict(response=dict(observation=later), call_closed=True))
+        earlier = dict(self.fixture.observation(), evidence_ref='cli:' + first)
+        self.store.execute(core.command('respond', dict(action_id=first, call_closed=True,
+            response=dict(observation=earlier, call_id=first, response_sha256='f'*64))))
+        with self.assertRaises(ControlError) as held:
+            self.store.execute(core.command('observe', earlier))
+        self.assertEqual(held.exception.code, 'CONFLICT')
+        self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+        self.store.execute(core.command('observe', self.fixture.observation()))
+        self.assertEqual(self.store.recover('example')['next_step'], 'REVIEW_OBSERVED_RESULT')
+
     def test_terminal_outcome_conflict_requires_recheck_before_revision(self):
         self.failed_submit()
         first = self.fixture.observation()

@@ -159,8 +159,10 @@ def _require_current_feedback(store, db, state, original, *, claimed=None):
     if claimed not in (None, "UNKNOWN"):
         m.require(observed and observed["outcome"] == claimed,
                   "Pending feedback disagrees with the original attempt", "PENDING")
-    if original["revision"] == state["revision"] and observed and observed["remote_state"] == "TERMINAL":
-        m.require(store._current_terminal(db, state), "Recheck the original task before new feedback", "PENDING")
+    if observed and observed["remote_state"] == "TERMINAL":
+        historical = original["revision"] != state["revision"]
+        m.require(store._current_terminal(db, original, historical=historical),
+                  "Recheck the original task before new feedback", "PENDING")
 
 
 def record_intent(store, db, body):

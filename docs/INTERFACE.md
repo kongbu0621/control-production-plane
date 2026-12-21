@@ -119,6 +119,8 @@ store = initialize("/absolute/private/new-control-store")
 
 同一尝试的适配器回执按动作下发顺序核对。若较晚下发的调用报告 `RUNNING`，即使 `observe` 与旧终态冲突而未写入，也须重新核实原任务退出。迟到的早期查询回执不能解除占用，也不能覆盖更新的退出证明。核实前，旧退出结论不能用于其他运行的准备或提交、修订计划、登记成果候选、新增 `ACCEPT` 或完成本次知识使用反馈。已有决定和反馈回执保留，独立维护停止证明仍按下述范围生效。
 
+当较晚的回执仍为 `TERMINAL`，却缺少明确的 `exited=true` 时，即使业务结果相同，也要暂停依赖旧退出证明的操作。只有 JSON 布尔值 `true` 表示确认退出。核实当前尝试时，重新查询原任务并记录有效退出观察。旧修订的迟到反馈按[知识接入边界](KNOWLEDGE.md#中断与边界)核对。
+
 若较晚下发的调用同样报告终态，但业务结果相反，或原成功结果已封存而新回执未确认封存，保留原观察和各次回执。`recover` 提示查询原任务，待取得与原结论一致的新证明后才可依赖该结果修订、登记候选、写入新的 `ACCEPT` 或发送反馈。两次均确认进程退出时，结果分歧本身不占用其他任务的执行位置。新增 `ACCEPT` 还须核对当前成功、退出和封存状态。
 
 `confirm_stopped` 用于原执行窗口已结束、公共状态仍有缺口的 `workspace.edit`。body 恰含 `run_id`、`attempt_id`、`operation_id`、`request_digest`、`binding_digest`、`evidence_ref`、`future_start_blocked`、`tree_exited`、`writers_stopped`、`effect_scope`。binding_digest 是本运行 binding 的规范化摘要；三个退出字段必须为 true，effect_scope 必须为 TASK_OWNED_COPY。受信维护者须核实原部署、请求、下发单位和进程树身份，原启动能力已被封锁，全部写入者已停止，副作用仅在原任务独立副本；单个 PID 不存在、控制器退出或错误码本身不足以证明。所有原调用必须已闭合。

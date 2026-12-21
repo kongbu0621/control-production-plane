@@ -926,6 +926,68 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.store.get_run('example')['attempt']['decision']['decision'], 'ACCEPT')
         self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
 
+    def test_candidate_and_acceptance_recheck_later_terminal_exit(self):
+        _, archived = self.sealed()
+        def read(name):
+            self.artifacts.read('example', artifact_id=archived['artifact_id'], version_id=archived['version_id'],
+                                output=self.root/name)
+        def unconfirmed():
+            # The public P adapter contract records the reply before observe.
+            # Preserve the same outcome and seal, changing only exit certainty.
+            first = self.store.get_run('example')['attempt']['observation']
+            action = self.queue('query')
+            later = dict(first, exited=False, evidence_ref='cli:' + action)
+            self.store.perform(action, self.spec['binding'], lambda p: dict(call_closed=True,
+                response=dict(observation=later, call_id=action, response_sha256='b'*64)))
+        unconfirmed()
+        with self.assertRaises(ControlError) as held:
+            read('held')
+        self.assertEqual(held.exception.code, 'NOT_READY')
+        self.assertNotIn('candidate', self.store.get_run('example')['attempt'])
+        self.perform('query')
+        read('confirmed')
+        candidate = self.store.get_run('example')['attempt']['candidate']
+        decision = command('decide', dict(run_id='example', attempt_id=candidate['attempt_id'],
+            candidate_digest=model.digest(candidate), actor='demo:reviewer', decision='ACCEPT', reason='Verified',
+            checks=[dict(condition=c, passed=True, evidence_ref='demo:review') for c in self.spec['goal']['acceptance']]))
+        unconfirmed()
+        with self.assertRaises(ControlError) as blocked:
+            self.store.execute(decision)
+        self.assertEqual(blocked.exception.code, 'PENDING')
+        self.assertNotIn('decision', self.store.get_run('example')['attempt'])
+        self.perform('query')
+        saved = self.store.execute(decision)
+        unconfirmed()
+        self.assertEqual(self.store.execute(decision)['receipt'], saved['receipt'])
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
+    def test_later_incomplete_exit_proof_blocks_revision_until_query(self):
+        self.perform('prepare')
+        self.perform('submit')
+        proof = dict(future_start_blocked=True, tree_exited=True, writers_stopped=True, collectors_stopped=True)
+        self.status = dict(operation_id=self.request['operation_id'], request_digest=self.request['request_digest'],
+            lifecycle='TERMINAL', phase='EXITED', outcome='FAILED', evidence='STAGING', exit_proof=proof)
+        self.perform('query')
+        revise = command('revise', dict(run_id='example', expected_revision=1, plan=self.spec['plan']))
+        for field in proof:
+            before = self.store.get_run('example')['attempt']['observation']
+            self.status['exit_proof'] = dict(proof, **{field: False})
+            query = self.queue('query')
+            with self.assertRaises(ControlError) as conflict:
+                self.adapter.perform(query)
+            self.assertEqual(conflict.exception.code, 'CONFLICT')
+            self.assertFalse(self.store.get_action(query)['response']['observation']['exited'])
+            self.assertEqual(self.store.get_run('example')['attempt']['observation'], before)
+            self.assertEqual(self.store.recover('example')['next_step'], 'QUERY_ORIGINAL_TASK')
+            with self.assertRaises(ControlError) as blocked:
+                self.store.execute(revise)
+            self.assertEqual(blocked.exception.code, 'PENDING')
+            self.status['exit_proof'] = proof
+            self.perform('query')
+        self.store.execute(revise)
+        self.assertEqual(self.store.get_run('example')['revision'], 2)
+        self.assertEqual(sum(r['tool']=='lh_job_submit' for r in self.requests), 1)
+
     def test_earlier_query_exit_recovered_after_running_cannot_become_current(self):
         self.perform('prepare')
         self.perform('submit')

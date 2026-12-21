@@ -172,6 +172,133 @@ class KnowledgeBoundaryTests(unittest.TestCase):
         self.assertEqual(self.a.feedback('example', 1, 'synthetic')['receipt'], first['receipt'])
         self.assertEqual(self.p.get_run('example')['knowledge_calls'][cid], call)
 
+    def test_current_feedback_cannot_use_superseded_exit_proof(self):
+        original, cid = self.submitted_result()
+        later = dict(original, exited=False, evidence_ref='demo:no-exit')
+        self.p.perform(self.queue('query'), self.spec['binding'], lambda p:
+                       dict(response=dict(observation=later), call_closed=True))
+        with self.assertRaises(ControlError) as blocked:
+            self.a.feedback('example', 1, 'frozen')
+        self.assertEqual(blocked.exception.code, 'PENDING')
+        self.assertNotIn(cid, self.p.get_run('example')['knowledge_calls'])
+        self.p.execute(command('observe', dict(original, evidence_ref='demo:confirmed')))
+        self.a.feedback('example', 1, 'frozen')
+
+    def delayed_query(self):
+        action = self.queue('query')
+        self.p.perform(action, self.spec['binding'], lambda p:
+                       dict(response=dict(transport_error='InterruptedResult'), call_closed=True))
+        return action
+
+    def complete_query(self, action, observed, **changes):
+        value = dict(observed, evidence_ref='cli:' + action, **changes)
+        self.p.execute(command('respond', dict(action_id=action, call_closed=True,
+            response=dict(observation=value, call_id=action, response_sha256='f'*64))))
+
+    def old_feedback(self, *, delivery=None, cli=False):
+        self.a.adopt('example', self.context)
+        self.submit()
+        state = self.p.get_run('example')
+        attempt = state['attempt']
+        observed = dict(run_id='example', attempt_id=attempt['attempt_id'], operation_id=attempt['operation_id'],
+            request_digest=attempt['prepared_request']['request_digest'], remote_state='TERMINAL',
+            outcome='FAILED', exited=True, evidence_state='STAGING', evidence_ref='demo:first')
+        earlier = self.delayed_query()
+        if cli:
+            action = self.delayed_query()
+            self.complete_query(action, observed)
+            observed = self.p.get_action(action)['response']['observation']
+        self.p.execute(command('observe', observed))
+        cid = key(self.p.identity['store_id'], state, 'complete_use')
+        if delivery:
+            execute = self.k.execute
+            def interrupt(raw):
+                if delivery == 'committed':
+                    execute(raw)
+                raise OSError('Synthetic interrupted K delivery')
+            with patch.object(self.a, '_open', return_value=self.k), patch.object(self.k, 'execute', side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    self.a.feedback('example', 1, 'frozen')
+        later = self.delayed_query()
+        last = self.delayed_query()
+        self.p.execute(command('revise', dict(run_id='example', expected_revision=1, plan=self.spec['plan'])))
+        return self.p.get_revision('example', 1), cid, earlier, later, last
+
+    def test_old_feedback_checks_late_running_even_after_new_observation(self):
+        old, cid, _, later, last = self.old_feedback()
+        observed = old['attempt']['observation']
+        self.a.adopt('example', self.context)
+        self.submit()
+        new = self.p.get_run('example')['attempt']
+        self.complete_query(later, observed, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.p.execute(command('observe', dict(observed, attempt_id=new['attempt_id'], operation_id=new['operation_id'],
+            request_digest=new['prepared_request']['request_digest'], evidence_ref='demo:new')))
+        with self.assertRaises(ControlError) as blocked:
+            self.a.feedback('example', 1, 'frozen')
+        self.assertEqual(blocked.exception.code, 'PENDING')
+        self.assertNotIn(cid, self.p.get_run('example')['knowledge_calls'])
+        self.complete_query(last, observed)
+        self.a.feedback('example', 1, 'frozen')
+        material = self.p.get_run('example')['knowledge_calls'][cid]['request']['body']['material']
+        self.assertEqual(json.loads(material['text'])['observation'], observed)
+        self.assertEqual(self.p.get_revision('example', 1), old)
+
+    def test_old_pending_feedback_rechecks_after_lookup_then_uses_original_bytes(self):
+        old, cid, _, later, last = self.old_feedback(delivery='pending', cli=True)
+        observed = old['attempt']['observation']
+        pending = self.p.get_run('example')['knowledge_calls'][cid]
+        lookup = self.k.get_operation
+        def late(*args):
+            self.complete_query(later, observed, outcome='CANCELLED')
+            return lookup(*args)
+        with patch.object(self.a, '_open', return_value=self.k), patch.object(
+                self.k, 'get_operation', side_effect=late), patch.object(self.k, 'execute', wraps=self.k.execute) as write:
+            with self.assertRaises(ControlError) as blocked:
+                self.a.resume('example', cid)
+            self.assertEqual(blocked.exception.code, 'PENDING')
+            write.assert_not_called()
+        self.assertEqual(self.p.get_run('example')['knowledge_calls'][cid], pending)
+        self.complete_query(last, observed)
+        reopened = KnowledgeAdapter(fixtures.open_store(self.root/'production'), self.config)
+        reopened.resume('example', cid)
+        saved = self.p.get_run('example')['knowledge_calls'][cid]
+        self.assertEqual(saved['state'], 'COMMITTED')
+        self.assertEqual(saved['request'], pending['request'])
+        self.assertEqual(self.p.get_revision('example', 1), old)
+
+    def test_old_feedback_cannot_be_cleared_by_another_operation(self):
+        old, cid, _, later, last = self.old_feedback(cli=True)
+        observed = old['attempt']['observation']
+        self.complete_query(later, observed, exited=False)
+        self.complete_query(last, observed, operation_id='wrong:operation')
+        with self.assertRaises(ControlError) as blocked:
+            self.a.feedback('example', 1, 'frozen')
+        self.assertEqual(blocked.exception.code, 'PENDING')
+        self.assertNotIn(cid, self.p.get_run('example')['knowledge_calls'])
+
+    def test_old_feedback_ignores_earlier_dispatch_and_next_attempt(self):
+        old, cid, earlier, _, _ = self.old_feedback(cli=True)
+        observed = old['attempt']['observation']
+        self.complete_query(earlier, observed, remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.a.adopt('example', self.context)
+        self.submit()
+        new = self.p.get_run('example')['attempt']
+        self.complete_query(self.delayed_query(), observed, attempt_id=new['attempt_id'], operation_id=new['operation_id'],
+            request_digest=new['prepared_request']['request_digest'], remote_state='RUNNING', outcome='UNKNOWN', exited=False)
+        self.a.feedback('example', 1, 'frozen')
+        saved = self.p.get_run('example')['knowledge_calls'][cid]
+        self.assertEqual(json.loads(saved['request']['body']['material']['text'])['observation'], observed)
+        self.assertEqual(self.p.get_revision('example', 1), old)
+
+    def test_old_committed_feedback_ack_survives_late_conflict(self):
+        old, cid, _, later, _ = self.old_feedback(delivery='committed')
+        self.complete_query(later, old['attempt']['observation'], outcome='CANCELLED')
+        with patch.object(self.a, '_open', return_value=self.k), patch.object(
+                self.k, 'execute', side_effect=AssertionError('duplicate K write')):
+            self.a.resume('example', cid)
+        self.assertEqual(self.p.get_run('example')['knowledge_calls'][cid]['state'], 'COMMITTED')
+        self.assertEqual(self.p.get_revision('example', 1), old)
+
     def test_invalid_context_rejected_before_intent_then_same_attempt_can_continue(self):
         attempt=self.p.get_run('example')['attempt']['attempt_id']
         bad=dict(self.context, Invalid='locally invalid key')
